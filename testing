@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.4.44 | Raid completion and session continuation
+-- HollowMoonHub | v1.4.45 | Session diagnostics and recovery
 -- Server combat rules remain authoritative.
-local VERSION = "1.4.44"
+local VERSION = "1.4.45"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -1745,7 +1745,10 @@ local function setup()
             pending = false, deadline = nil, requestToken = 0, generation = 0,
             lastError = nil, reconnectStatus = "Off", idleStatus = "Off",
             nextPoll = 0, nextUI = 0, canRead = false, canListen = false,
-            externalTeleportUntil = 0,
+            externalTeleportUntil = 0, dispatched = false, genericFailureAt = nil,
+            lastFailure = "None", lastDisconnect = "None", inputStatus = "Not tested",
+            testStatus = "Not run", testAt = -math.huge, inputBusy = false,
+            lastAttemptCount = 0,
         }
         local reconnectErrors = {
             DisconnectConnectionLost = true, DisconnectTimeout = true,
@@ -1753,7 +1756,7 @@ local function setup()
             DisconnectSendPacketError = true, NetworkTimeout = true,
         }
         local retryableTeleportErrors = { Failure = true, Flooded = true, GameFull = true }
-        local autoExec={enabled=false,queued=false,status="Off"}
+        local autoExec={enabled=false,queued=false,status="Off",restore="Fresh session"}
         local function queueAPI()
             if type(queue_on_teleport)=="function" then return queue_on_teleport end
             if type(queueonteleport)=="function" then return queueonteleport end
@@ -1828,7 +1831,9 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         local function enabled(reason)
             return reason == "reconnect" and recovery.reconnect
         end
-        local function idleInputTest(now)
+        local function idleInputTest(now, manual)
+            if recovery.inputBusy then return end
+            recovery.inputBusy = true
             recovery.idleSignal = false
             recovery.nextPulse = now + IDLE_TEST_INTERVAL
             local ok, err = pcall(function()
@@ -1852,13 +1857,20 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 end
                 return true
             end)
+            recovery.inputBusy = false
             if not ok then
                 recovery.idleFailed = true
+                recovery.inputStatus = "Rejected: " .. tostring(err)
                 recovery.idleStatus = "Input unavailable: " .. tostring(err)
+                if manual then recovery.testStatus = recovery.inputStatus end
             elseif err then
+                recovery.idleFailed = false
+                recovery.inputStatus = "Key press/release accepted; idle reset unverified"
                 recovery.lastPulse = now
                 recovery.idleStatus = "Key input sent; awaiting idle report"
+                if manual then recovery.testStatus = recovery.inputStatus end
             else
+                if manual then recovery.testStatus = "Skipped: input focus or key held" end
                 recovery.idleSignal = true
                 recovery.nextPulse = now + 5
                 recovery.idleStatus = "Waiting for input focus to clear"
@@ -1866,17 +1878,22 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         end
         local function clearRecovery()
             recovery.reason, recovery.due, recovery.pending, recovery.deadline, recovery.tries = nil, nil, false, nil, 0
+            recovery.dispatched, recovery.genericFailureAt = false, nil
             recovery.generation = recovery.generation + 1
         end
         local function request(reason, now)
             if not session.alive or not enabled(reason) or recovery.reason then return end
             recovery.reason, recovery.tries, recovery.due = reason, 0, now + 1
+            recovery.lastAttemptCount = 0
+            recovery.lastFailure = "None"
             status(reason, "Rejoin queued")
         end
         local function failed(message, retryable)
             if not recovery.pending then return end
             local reason = recovery.reason
             recovery.pending, recovery.deadline = false, nil
+            recovery.dispatched, recovery.genericFailureAt = false, nil
+            recovery.lastFailure = message
             if not session.alive then return end
             if enabled(reason) and retryable and recovery.tries < MAX_ATTEMPTS then
                 recovery.due = os.clock() + math.min(2 ^ recovery.tries, 8)
@@ -1897,27 +1914,37 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             local name = enumName(value)
             if not reconnectErrors[name] then
                 if name == "OK" or name == "None" or name == "NoError" or name == "0" then
-                    if not recovery.reason then recovery.reconnectStatus = "Monitoring" end
+                    if recovery.reason and not recovery.dispatched then
+                        clearRecovery()
+                        recovery.reconnectStatus = "Disconnect cleared; retry cancelled"
+                    elseif not recovery.reason then
+                        if recovery.lastError ~= nil or recovery.reconnectStatus ~= "Disconnect cleared; retry cancelled" then
+                            recovery.reconnectStatus = "Monitoring"
+                        end
+                    end
                     recovery.lastError = nil
                 elseif name and name ~= recovery.lastError then
                     recovery.lastError = name
+                    recovery.lastDisconnect = name
+                    if recovery.reason and not recovery.dispatched then clearRecovery() end
                     if not recovery.reason then recovery.reconnectStatus = "Not retried: " .. name end
                 end
                 return
             end
             if recovery.lastError ~= name then
                 recovery.lastError = name
+                recovery.lastDisconnect = name
                 request("reconnect", os.clock())
             end
         end
         recovery.canListen = optionalConnect(function() return gui.ErrorMessageChanged end, observeDisconnect)
         recovery.canRead = pcall(function() return gui:GetErrorCode() end)
-        optionalConnect(function() return teleport.TeleportInitFailed end, function(who, result, _, placeId)
-            if not session.alive or who ~= player or not recovery.pending or placeId ~= game.PlaceId then return end
+        local failureEventOK = optionalConnect(function() return teleport.TeleportInitFailed end, function(who, result, _, placeId)
+            if not session.alive or who ~= player or not recovery.pending or not recovery.dispatched or placeId ~= game.PlaceId then return end
             local name = enumName(result)
             failed("Teleport failed: " .. tostring(name), retryableTeleportErrors[name] == true)
         end)
-        optionalConnect(function() return player.OnTeleport end, function(teleportState, placeId)
+        local teleportEventOK = optionalConnect(function() return player.OnTeleport end, function(teleportState, placeId)
             if not session.alive then return end
             local name = enumName(teleportState)
             if name=="Failed" then
@@ -1926,8 +1953,11 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             elseif name=="Started" or name=="WaitingForServer" or name=="InProgress" or name=="RequestedFromServer" then
                 queueContinuation()
             end
-            if recovery.pending and (placeId == nil or placeId == game.PlaceId) then
-                if name == "Failed" then failed("Teleport failed", false)
+            if recovery.pending and recovery.dispatched and (placeId == nil or placeId == game.PlaceId) then
+                if name == "Failed" then
+                    -- The generic event can precede the detailed failure; don't consume the attempt yet.
+                    recovery.genericFailureAt = recovery.genericFailureAt or os.clock()
+                    status(recovery.reason, "Waiting for teleport failure details")
                 else status(recovery.reason, "Teleport: " .. tostring(name)) end
             elseif name ~= "Failed" then
                 recovery.externalTeleportUntil = os.clock() + TELEPORT_TIMEOUT
@@ -2001,11 +2031,55 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 autoExec.status=autoExec.enabled and (autoExec.queued and "Queued for arrival" or (queueAPI() and "Ready for teleport" or "Queue API unavailable")) or "Off"
             end})
         watch("execute","Auto Execute Status")
+        local diagnostics = Window.SettingsTab:Section({Title="Session Diagnostics",Side="Left",Id="hmh/session-diagnostics"})
+        local function diagnostic(id,title)
+            watchers[id]={element=diagnostics:Label({Text=title,Value="Not checked"})}
+        end
+        diagnostic("apis","Disconnect API")
+        diagnostic("events","Teleport Events")
+        diagnostic("idleEvents","Idle / Input Events")
+        diagnostic("virtual","Virtual Input")
+        diagnostic("test","Anti AFK Test Result")
+        diagnostic("disconnect","Last Disconnect")
+        diagnostic("failure","Last Teleport Failure")
+        diagnostic("tries","Reconnect Attempts")
+        diagnostic("queue","Teleport Queue API")
+        diagnostic("restore","Restored Session Settings")
+        diagnostics:Button({Title="Test Anti AFK Input",Style="Ghost",Tooltip="Sends one modifier-key tap in this session. Does not teleport or prove an idle reset.",Callback=function()
+            local now=os.clock()
+            if not session.alive or recovery.inputBusy or now-recovery.testAt<5 then return end
+            recovery.testAt=now
+            if recovery.pending or now<recovery.externalTeleportUntil then
+                recovery.testStatus="Skipped: teleport in progress"
+            else
+                idleInputTest(now,true)
+            end
+            recovery.nextUI=0
+        end})
+        session.reportResume=function(configText, imported)
+            if not imported then autoExec.restore="Import failed; autoload attempted"; return end
+            local ok, snapshot=pcall(function() return game:GetService("HttpService"):JSONDecode(configText) end)
+            if not ok or type(snapshot)~="table" or type(snapshot.Flags)~="table" then
+                autoExec.restore="Imported; verification unavailable"; return
+            end
+            local actual={SystemAutoReconnect=recovery.reconnect,SystemAntiAFK=recovery.idle,SystemAutoExecute=autoExec.enabled}
+            local count=0
+            for flag,value in pairs(actual) do
+                if snapshot.Flags[flag]~=nil then
+                    if snapshot.Flags[flag]~=value then autoExec.restore="Mismatch: "..flag; return end
+                    count=count+1
+                end
+            end
+            autoExec.restore=count.."/3 session toggles verified"
+        end
         sessionStep = function(now)
             if not session.alive then return end
             if recovery.reconnect and now >= recovery.nextPoll then
                 recovery.nextPoll = now + 5
                 observeDisconnect()
+            end
+            if recovery.pending and recovery.genericFailureAt and now-recovery.genericFailureAt>=3 then
+                failed("Teleport failed; no detailed result",false)
             end
             if recovery.pending and recovery.deadline and now >= recovery.deadline then
                 -- An ambiguous result is not proof of failure. Do not send another teleport.
@@ -2032,10 +2106,16 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 end
             end
             if recovery.reason and not recovery.pending and recovery.due and now >= recovery.due then
+                -- Re-read immediately before dispatch, not only on the polling interval.
+                observeDisconnect()
+            end
+            if recovery.reason and not recovery.pending and recovery.due and now >= recovery.due then
                 local reason = recovery.reason
                 if not enabled(reason) then clearRecovery()
                 elseif now >= recovery.externalTeleportUntil then
                     recovery.tries = recovery.tries + 1
+                    recovery.lastAttemptCount = recovery.tries
+                    recovery.dispatched, recovery.genericFailureAt = false, nil
                     recovery.pending, recovery.due, recovery.deadline = true, nil, now + TELEPORT_TIMEOUT
                     recovery.requestToken = recovery.requestToken + 1
                     local token, generation = recovery.requestToken, recovery.generation
@@ -2043,6 +2123,9 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                     task.spawn(function()
                         if not session.alive or generation ~= recovery.generation or token ~= recovery.requestToken then return end
                         if not enabled(reason) then clearRecovery(); return end
+                        observeDisconnect()
+                        if not session.alive or generation ~= recovery.generation or token ~= recovery.requestToken then return end
+                        recovery.dispatched = true
                         local ok, err = pcall(function() teleport:Teleport(game.PlaceId, player) end)
                         if not session.alive or token ~= recovery.requestToken or generation ~= recovery.generation then return end
                         if not ok then failed("Rejoin unavailable: " .. tostring(err), false) end
@@ -2064,6 +2147,16 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 end
                 show("clock", idleText)
                 show("attempt", not recovery.idle and "Off" or (recovery.lastAttempt and (duration(now - recovery.lastAttempt) .. " ago (attempt)") or "None"))
+                show("apis",(recovery.canRead and "Read OK" or "Read unavailable").." / "..(recovery.canListen and "Event OK" or "Polling only"))
+                show("events",(teleportEventOK and "State OK" or "State unavailable").." / "..(failureEventOK and "Failure OK" or "Failure unavailable"))
+                show("idleEvents",(idleEventOK and "Idle OK" or "Idle unavailable").." / "..(inputOK and "Input OK" or "Input unavailable"))
+                show("virtual",recovery.inputStatus)
+                show("test",recovery.testStatus)
+                show("disconnect",recovery.lastDisconnect)
+                show("failure",recovery.lastFailure)
+                show("tries",tostring(recovery.lastAttemptCount).."/"..MAX_ATTEMPTS)
+                show("queue",queueAPI() and "Available (not an arrival test)" or "Unavailable")
+                show("restore",autoExec.restore)
             end
         end
     end
@@ -3487,6 +3580,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
     end)
     if resumeConfig then
         local ok,applied,reason=pcall(function() return Window.Config:Import(resumeConfig) end)
+        if session.reportResume then pcall(session.reportResume,resumeConfig,ok and applied==true) end
         resumeConfig=nil
         if not ok or applied~=true then
             warn("HollowMoonHub continuation settings unavailable: "..tostring(ok and reason or applied))
