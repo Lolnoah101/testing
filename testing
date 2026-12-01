@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.4.45 | Session diagnostics and recovery
+-- HollowMoonHub | v1.4.46 | Smart Farm selected enemy priority
 -- Server combat rules remain authoritative.
-local VERSION = "1.4.45"
+local VERSION = "1.4.46"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -2335,7 +2335,15 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         if penalty and penalty>os.clock() then cycle=cycle*4 end
         return {clear=clear,cycle=cycle,gold=gold/cycle,xp=xp/cycle,observed=sample~=nil}
     end
-    function farm.smart.choose(candidates,mode)
+    function farm.smart.choose(candidates,mode,preferSelected)
+        -- Smart Farm preference is a strict priority, not a score bonus.
+        -- If no selected enemy is eligible, rank all groups normally.
+        local selectedAvailable=false
+        if preferSelected and mode=="Smart Farm" then
+            for _,c in ipairs(candidates) do
+                if c.r.selected then selectedAvailable=true; break end
+            end
+        end
         local best,bestScore,hiGold,hiXP,hiCount= nil,-math.huge,0,0,1
         for _,c in ipairs(candidates) do
             hiGold=math.max(hiGold,c.pred.gold); hiXP=math.max(hiXP,c.pred.xp); hiCount=math.max(hiCount,c.r.count)
@@ -2343,7 +2351,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         for _,c in ipairs(candidates) do
             local p,r=c.pred,c.r
             local score
-            if mode=="Selected Enemies" and not r.selected then score=nil
+            if (mode=="Selected Enemies" or selectedAvailable) and not r.selected then score=nil
             elseif mode=="Nearest" then score=-c.distance
             elseif mode=="Fastest Clear" then score=-p.cycle
             elseif mode=="Largest Group" then score=r.count
@@ -2523,7 +2531,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             local humanoid=root.Parent:FindFirstChildOfClass("Humanoid")
             local speed=farm.method=="Tween" and farm.tweenMaxSpeed or (humanoid and humanoid.WalkSpeed or 16)
             for _,c in ipairs(candidates) do c.pred=S.predict(c.r,c.distance,speed) end
-            local chosen=S.choose(candidates,mode)
+            local chosen=S.choose(candidates,mode,farm.activeMode=="normal" and not engaged)
             if chosen then best,desc=chosen.pack,chosen.r end
         end
         if farm.activeMode~="quest" then
