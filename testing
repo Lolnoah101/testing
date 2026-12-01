@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.4.46 | Smart Farm selected enemy priority
+-- HollowMoonHub | v1.4.47 | Overworld dropped chest collection
 -- Server combat rules remain authoritative.
-local VERSION = "1.4.46"
+local VERSION = "1.4.47"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -139,6 +139,7 @@ local function setup()
     local farm = { enabled = false, raidEnabled = false, method = "Tween", position = "Behind", distance = 5,
         levelMode = "Smart Farm", tweenMaxSpeed = 80,
         generation = 0, nextScan = 0, nextMove = 0, moveDeadline = 0, arrived = false }
+    farm.dropped = {enabled=false, nextAt=0, attempts={}}
     local quest = {enabled=false, active=false, combat=false, revision=0, nextAt=0, nextPoll=0, busy=false, labels={}}
     local questStep
     local priority={order={"Raids","Regular Farm","Quests"},owner=nil,map="previous",autoReturn=false,labels={},nextAt=0}
@@ -232,6 +233,7 @@ local function setup()
         return nil
     end
     local function movementEnabled(owner)
+        if farm.droppedBusy then return false end
         local inRaid = workspace:GetAttribute("GamemodeId") == "raid"
         local paused = inRaid and farm.raidEnabled and not farm.mode()
         if not inRaid and (priority.travelBusy or priority.owner=="Raids") then return false end
@@ -700,6 +702,144 @@ local function setup()
             if attempt.sent then priority.lastChestAt=now end
             chestState.nextAt=now+1
         end
+        -- Overworld chests use the same public tag and claimant/key rules as raid chests.
+        -- This collector is independent of the raid toggle and owns movement only while collecting.
+        function farm.droppedStep(now,character)
+            local d=farm.dropped
+            local area=player:GetAttribute(overworld.CurrentWorldAttribute)
+            local function release()
+                if farm.droppedBusy then farm.nextScan=0 end
+                farm.droppedBusy=false
+            end
+            local function hold()
+                if not farm.droppedBusy then
+                    if farm.smart.encounter then farm.smart.observe(now,nil) end
+                    resetFarm(); stopGoldMovement()
+                end
+                farm.droppedBusy=true
+                return true
+            end
+            if not session.alive or workspace:GetAttribute("GamemodeId")~="overworld" then
+                d.area=nil; d.bossEngaged=false; d.graceUntil=nil; d.pending=nil; d.nextAt=0
+                release(); return false
+            end
+            if d.area~=area then
+                d.area=area; d.attempts={}; d.pending=nil; d.bossEngaged=false; d.graceUntil=nil; d.nextAt=0
+                release()
+            end
+            if not d.enabled then
+                d.bossEngaged=false; d.graceUntil=nil; d.pending=nil; d.nextAt=0
+                release(); return false
+            end
+            if not area or quest.travel or priority.travelBusy or quest.busy or
+                (priority.raid and (priority.raid.busy or priority.raid.readySent)) then
+                release(); return false
+            end
+            local root=character and (character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart)
+            local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+            if not root or not humanoid or humanoid.Health<=0 then
+                d.bossEngaged=false; d.graceUntil=nil; d.pending=nil; d.nextAt=0
+                release(); return false
+            end
+            local encounter=focus.resolve()
+            if encounter and encounter.phase=="engaged" then
+                for pack in pairs(encounter.packSet or {}) do
+                    if packs.isLivePack(pack) and packs.hasActiveMember(pack) then
+                        local sample=farm.smart.encounter
+                        if sample and sample.pack==pack and sample.r.boss then d.bossEngaged=true end
+                        release(); return false
+                    end
+                end
+            end
+            if d.bossEngaged then
+                d.bossEngaged=false; d.graceUntil=now+3; d.nextAt=0
+            end
+            if now<d.nextAt then return farm.droppedBusy==true end
+            d.nextAt=now+0.25
+            if d.pending then
+                local pending=d.pending
+                -- FireServer has no reply; wait briefly for the actual chest to disappear.
+                if pending.model:IsDescendantOf(workspace) and collection:HasTag(pending.model,"Chest")
+                    and now<pending.untilAt then return hold() end
+                d.pending=nil
+            end
+            local centers={}
+            for _,id in ipairs(overworld.getReleasedAreaIds()) do
+                local _,offset=overworld.getAreaMap(id)
+                centers[id]=offset or Vector3.zero
+            end
+            local function sameArea(position)
+                local closest,dist
+                for id,center in pairs(centers) do
+                    local n=flat(position-center).Magnitude
+                    if not dist or n<dist then closest,dist=id,n end
+                end
+                return closest==area
+            end
+            local nearest, waiting, seen=nil,false,{}
+            for _,chest in ipairs(collection:GetTagged("Chest")) do
+                if chest:IsDescendantOf(workspace) and (chest:IsA("Model") or chest:IsA("BasePart")) then
+                    local id=chest:GetAttribute("ChestId")
+                    local valid=(type(id)=="string" and id~="") or type(id)=="number"
+                    if valid then
+                        seen[id]=true
+                        local a=d.attempts[id]
+                        if not a then a={count=0,moveFailures=0,seenAt=now}; d.attempts[id]=a end
+                        a.seenAt=now
+                        if not a.sent and a.count<3 and now>=(a.retryAt or 0)
+                            and listedFor(chest:GetAttribute("ClaimantUserIds"),viewer,true) and chestKeyAvailable(chest) then
+                            local prompt=chest:FindFirstChildWhichIsA("ProximityPrompt",true)
+                            local position=chest:IsA("Model") and chest:GetPivot().Position or chest.Position
+                            if prompt then
+                                local parent=prompt.Parent
+                                if parent and parent:IsA("BasePart") then position=parent.Position
+                                elseif parent and parent:IsA("Attachment") then position=parent.WorldPosition
+                                elseif parent and parent:IsA("Model") then position=parent:GetPivot().Position end
+                            end
+                            if position and sameArea(position) then
+                                if prompt and prompt.Enabled and prompt.MaxActivationDistance>0 then
+                                    a.waitAt=nil
+                                    local distance=(root.Position-position).Magnitude
+                                    if not nearest or distance<nearest.distance then
+                                        nearest={model=chest,id=id,attempt=a,position=position,distance=distance,radius=prompt.MaxActivationDistance}
+                                    end
+                                else
+                                    a.waitAt=a.waitAt or now
+                                    if now-a.waitAt<5 then waiting=true end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            -- Bound stale records while preserving duplicate protection for loaded chests.
+            if now>=(d.pruneAt or 0) then
+                d.pruneAt=now+30
+                for id,a in pairs(d.attempts) do if not seen[id] and now-a.seenAt>120 then d.attempts[id]=nil end end
+            end
+            if not nearest then
+                if waiting or now<(d.graceUntil or 0) then return hold() end
+                release(); return false
+            end
+            if movement.IsBusy() or not movement.CanMove() then release(); return false end
+            local a=nearest.attempt
+            hold()
+            if nearest.distance>nearest.radius then
+                if farm.chestTeleport(root,humanoid,nearest.position,nearest.radius) then
+                    a.moveFailures=0; d.nextAt=now+0.75
+                else
+                    a.moveFailures=a.moveFailures+1
+                    if a.moveFailures>=3 then a.moveFailures=0; a.retryAt=now+10; release(); return false end
+                    d.nextAt=now+0.5
+                end
+                return true
+            end
+            a.count=a.count+1; a.retryAt=now+3
+            a.sent=pcall(network.OpenChest.FireServer,network.OpenChest,nearest.id)
+            if a.sent then d.pending={model=nearest.model,untilAt=now+3} end
+            d.nextAt=now+0.75
+            return true
+        end
         -- End-of-run votes and reward dismissal are independent of raid-start automation.
         local finish = {autoContinue=false,returnToLobby=false,retry=false,nextTier=false,nextAt=0}
         -- The same replicated intermission attribute used by the native card UI.
@@ -986,13 +1126,13 @@ local function setup()
             end
         end
         raidStep=function(now)
-            if not session.alive or not raid.enabled or raid.failed or raid.busy or (priority.keys() or 0)<1 or priority.owner~="Raids" or priority.travelBusy or quest.active or now<raid.nextAt or peek(data.Status)~="ready" then return end
+            if not session.alive or not raid.enabled or raid.failed or raid.busy or farm.droppedBusy or (priority.keys() or 0)<1 or priority.owner~="Raids" or priority.travelBusy or quest.active or now<raid.nextAt or peek(data.Status)~="ready" then return end
             -- Only the public overworld has the normal raid lobby flow.
             if workspace:GetAttribute("GamemodeId")~="overworld" then return end
             raid.nextAt=now+2; raid.busy=true; local rev=raid.revision
             task.spawn(function()
                 local ok,err=pcall(function()
-                    if not session.alive or not raid.enabled or raid.revision~=rev or priority.owner~="Raids" or (priority.keys() or 0)<1 then return end
+                    if not session.alive or not raid.enabled or raid.revision~=rev or farm.droppedBusy or priority.owner~="Raids" or (priority.keys() or 0)<1 then return end
                     if not raid.deps then raid.deps={lobby=require(child(services,"ClientLobbyService")),offers=require(child(services,"ClientRaidOfferService")),
                         rules=require(child(sharedModules,"PartyRules")),quests=require(child(services,"ClientQuestContext"))} end
                     local d=raid.deps; local lobby=peek(d.lobby.CurrentLobby)
@@ -1177,6 +1317,11 @@ local function setup()
         local Misc = Window:Tab({ Title = "Misc", Icon = "gift", Columns = 2 })
         local Rewards = Misc:SubTab({Title="Rewards", Icon="gift"})
         local rewards = Rewards:Section({ Title = "Rewards", Side = "Left" })
+        rewards:Toggle({Title="Auto Open Dropped Chests",Flag="MiscAutoOpenDroppedChests",Default=false,
+            Tooltip="Collects eligible overworld chests before returning to farming. Raid chests use their own toggle.",Callback=function(on)
+                farm.dropped.enabled=on==true; farm.dropped.nextAt=0
+                if not farm.dropped.enabled then farm.droppedBusy=false; farm.dropped.pending=nil; farm.dropped.graceUntil=nil end
+            end})
         local QuestsTab = Misc:SubTab({Title="Quests", Icon="scroll-text"})
         local PriorityTab=Misc:SubTab({Title="Priority",Icon="list-ordered"})
         local priorityCard=PriorityTab:Section({Title="Activity Priority",Side="Left"})
@@ -3497,6 +3642,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
     local elapsed, busy, errors, retryAt = 0, false, 0, 0
     local function update()
         if peek(data.Status) ~= "ready" then
+            farm.droppedBusy=false
             questStep(os.clock(),player.Character)
             if farm.pack or farm.goal or farm.tweenGoal then resetFarm() end
             stopGoldMovement()
@@ -3505,6 +3651,8 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         end
         local character = player.Character
         local now = os.clock()
+        -- Loot owns movement before the scheduler selects its next activity.
+        if farm.droppedStep(now,character) then return end
         priority.step(now,character)
         local questActive = questStep(now,character)
         if priority.travelBusy or (workspace:GetAttribute("GamemodeId")=="overworld" and priority.owner=="Raids") then return end
@@ -3579,7 +3727,8 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         if not session.alive then return end
         pcall(resetFarm)
         pcall(stopGoldMovement)
-        farm.chestBusy=false
+        farm.chestBusy=false; farm.droppedBusy=false
+        farm.dropped.pending=nil; farm.dropped.bossEngaged=false; farm.dropped.graceUntil=nil; farm.dropped.nextAt=0
         table.clear(skillNext)
         table.clear(goldSkipped)
         goldRetryAt, lootGraceUntil, previouslyEngaged = 0, 0, false
@@ -3622,6 +3771,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         busy = false
         if not session.alive then return end
         if ok then errors = 0 else
+            farm.droppedBusy=false
             errors += 1
             retryAt = os.clock() + math.min(2 ^ errors, 15)
             if errors == 1 then warn("HollowMoonHub service error: " .. tostring(err)) end
