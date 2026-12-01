@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.4.43 | Adaptive farm targeting
+-- HollowMoonHub | v1.4.44 | Raid completion and session continuation
 -- Server combat rules remain authoritative.
-local VERSION = "1.4.43"
+local VERSION = "1.4.44"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -11,6 +11,10 @@ local env = getgenv and getgenv() or shared
 local key = "HollowMoonHub_Combat_78266264678775"
 if env[key] then warn("HollowMoonHub is already running. Unload before re-running."); return end
 local session = { alive = true }
+local resumeKey = key .. "_Resume"
+local resumeConfig = env[resumeKey]
+env[resumeKey] = nil
+if type(resumeConfig) ~= "string" then resumeConfig = nil end
 env[key] = session
 local connection, characterRemovingConnection
 local sessionConnections = {}
@@ -61,7 +65,8 @@ local function setup()
     assert(type(ability.IsReady) == "function" and type(ability.ActivateBySlotIndex) == "function", "Hotbar ability API mismatch")
     local OasisUI = loadstring(game:HttpGet(SOURCE))()
     local Window = OasisUI:CreateWindow({
-        Title = "HollowMoonHub", Subtitle = "Lobby, Farm, Summons & Misc", Tags = { "v" .. VERSION },
+        Title = "Anime Champions X [NEW]", Subtitle = "By | HollowMoonHub", Tags = { "v" .. VERSION },
+        AutoLoad = resumeConfig == nil,
         Folder = FOLDER, Theme = "Obsidian", ToggleKey = Enum.KeyCode.RightShift,
         CloseAction = "Confirm"
     })
@@ -712,6 +717,10 @@ local function setup()
             return raw==nil or raw==""
         end
         local completion = Raids:Section({Title="Raid Completion",Side="Right"})
+        local completionLabel=completion:Label({Text="Completion Status",Value="Idle"})
+        local function finishStatus(value)
+            if finish.status~=value and pcall(function() completionLabel:SetValue(value) end) then finish.status=value end
+        end
         local function endToggle(title,flag,field)
             completion:Toggle({Title=title,Flag=flag,Default=false,Callback=function(on)
                 finish[field]=on==true
@@ -735,7 +744,8 @@ local function setup()
         local function clearFinish(runId)
             finish.runId=runId; finish.snapshot=nil; finish.vote=nil
             finish.attempt=nil; finish.depsWarned=false; finish.nextVoteAt=0
-            finish.completedAt=nil
+            finish.completedAt=nil; finish.refusals=0
+            finishStatus("Waiting for results")
         end
         local function subscribe(remote,callback)
             if remote and remote.OnClientEvent then
@@ -758,6 +768,15 @@ local function setup()
         end)
         subscribe(network.MatchResults_VoteState,function(vote)
             if type(vote)=="table" and type(vote.votes)=="table" then finish.vote=vote end
+        end)
+        -- Only a matching, explicit server refusal permits a second vote. The native
+        -- callback can also run on a local watchdog timeout, which is ambiguous.
+        subscribe(network.Departure_Refused,function(token,reason)
+            local attempt=finish.attempt
+            if not attempt or token==nil or attempt.token~=token then return end
+            finish.attempt=nil; finish.refusals=(finish.refusals or 0)+1
+            finish.nextVoteAt=os.clock()+math.min(5*finish.refusals,15)
+            finishStatus("Departure refused; retry pending")
         end)
         local function shown(gui,root)
             local node=gui
@@ -803,7 +822,7 @@ local function setup()
             if finish.nextTier and snapshot.status=="victory" and type(snapshot.nextActivityId)=="string" and snapshot.nextActivityId~=""
                 and (snapshot.nextGamemodeId==nil or snapshot.nextGamemodeId=="raid") then return "next" end
             if finish.retry and snapshot.noRetry~=true then return "retry" end
-            if finish.returnToLobby then return "lobby" end
+            if finish.returnToLobby or (snapshot.noRetry==true and finish.retry and raid.enabled and priority.autoReturn) then return "lobby" end
         end
         raidFinishStep=function(now)
             if not session.alive or now<finish.nextAt then return end
@@ -828,19 +847,36 @@ local function setup()
                 end
             end
             local currentMode=workspace:GetAttribute("GamemodeId")
-            if not wantsVote or farm.chestBusy or (currentMode=="raid" and priority.lastChestAt and now-priority.lastChestAt<3) or popupActive or (finish.lastPopupAt and now-finish.lastPopupAt<1) or (currentMode~="raid" and currentMode~="stage") or finish.attempt or now<(finish.nextVoteAt or 0) then return end
+            if not wantsVote then finishStatus("Off"); return end
+            if currentMode~="raid" and currentMode~="stage" then finishStatus("Waiting for a run"); return end
+            if farm.chestBusy or (currentMode=="raid" and priority.lastChestAt and now-priority.lastChestAt<3) then finishStatus("Collecting chests"); return end
+            if popupActive or (finish.lastPopupAt and now-finish.lastPopupAt<1) then finishStatus("Waiting for reward Continue"); return end
             local snapshot,vote=finish.snapshot,finish.vote
-            if not snapshot or snapshot.gamemodeId~=currentMode or not vote or not finish.completedAt or now-finish.completedAt<2 or snapshot.chestWaiting==true then return end
-            if snapshot.status~="victory" and snapshot.status~="defeat" and snapshot.status~="outOfTime" then return end
-            if vote.phase~="idle" and vote.phase~="counting" then return end
-            if vote.outcome~=nil or (type(vote.resolveAt)=="number" and workspace:GetServerTimeNow()>=vote.resolveAt) then return end
-            local participants=snapshot.participantUserIds
-            if type(participants)~="table" or not table.find(participants,player.UserId) then return end
-            for _,entry in pairs(vote.votes) do
-                if type(entry)=="table" and entry.userId==player.UserId and (entry.resolved or entry.option~=nil) then return end
+            if not snapshot or snapshot.gamemodeId~=currentMode then finishStatus("Waiting for result snapshot"); return end
+            if not finish.completedAt or now-finish.completedAt<2 or snapshot.status=="ongoing" then finishStatus("Run in progress"); return end
+            if snapshot.chestWaiting==true then finishStatus("Server waiting for chest"); return end
+            if snapshot.status~="victory" and snapshot.status~="defeat" and snapshot.status~="outOfTime" then finishStatus("Unknown result status"); return end
+            if vote then
+                if vote.phase and vote.phase~="idle" and vote.phase~="counting" then finishStatus("Vote phase: "..tostring(vote.phase)); return end
+                if vote.outcome~=nil or (type(vote.resolveAt)=="number" and workspace:GetServerTimeNow()>=vote.resolveAt) then finishStatus("Vote resolved; waiting for departure"); return end
             end
+            local participants=snapshot.participantUserIds
+            if type(participants)~="table" or not table.find(participants,player.UserId) then finishStatus("Waiting for participation data"); return end
+            -- The native vote handler permits a nil vote state. A known existing vote is never overwritten.
+            for _,entry in pairs(vote and vote.votes or {}) do
+                if type(entry)=="table" and entry.userId==player.UserId and (entry.resolved or entry.option~=nil) then
+                    finishStatus("Vote confirmed: "..tostring(entry.option or "resolved")); return
+                end
+            end
+            if finish.attempt then
+                finishStatus(now-finish.attempt.at>=20 and "Vote unconfirmed; check results" or ("Vote sent: "..finish.attempt.choice)); return
+            end
+            if (finish.refusals or 0)>=3 then finishStatus("Departure refused 3 times"); return end
+            if now<(finish.nextVoteAt or 0) then finishStatus("Departure retry cooldown"); return end
             local choice=resultChoice(snapshot)
-            if not choice then return end
+            if not choice then
+                finishStatus(currentMode=="raid" and priority.keys()==nil and "Waiting for Raid Keys" or "No eligible completion action"); return
+            end
             finish.nextVoteAt=now+3
             if not finish.transition then
                 local ok,module=pcall(function() return require(child(services,"ClientTeleportTransitionService")) end)
@@ -851,7 +887,7 @@ local function setup()
                 finish.transition=module
             end
             if not session.alive or finish.snapshot~=snapshot or resultChoice(snapshot)~=choice then return end
-            local userIds=vote.soloRun and {player.UserId} or participants
+            local userIds=vote and vote.soloRun and {player.UserId} or participants
             local destination
             if choice=="lobby" then
                 local gamemode=RS:FindFirstChild("GamemodeState",true)
@@ -863,22 +899,29 @@ local function setup()
             end
             if not destination.activityId then return end
             -- Native departure token is required for correct teleport presentation and server handshake.
-            local attempt={choice=choice,runId=snapshot.runId,sent=false}
+            local attempt={choice=choice,runId=snapshot.runId,sent=false,at=now}
             finish.attempt=attempt
+            finishStatus("Requesting: "..choice)
             local ok,accepted=pcall(finish.transition.Depart,{
                 kind="vote",destination=destination,
+                onRefused=function()
+                    if not session.alive or finish.attempt~=attempt then return end
+                    finishStatus("Departure unconfirmed; waiting for server")
+                end,
                 send=function(token)
                     if not session.alive or finish.attempt~=attempt or attempt.sent then return end
-                    attempt.sent=true
+                    attempt.sent=true; attempt.token=token
                     network.MatchResults_SetVote:FireServer(choice,token)
                 end
             })
-            -- Once submitted, never resend (same-option votes can cancel the original vote).
-            if not attempt.sent and finish.attempt==attempt then
-                finish.attempt=nil
-                if not ok then
-                    finish.nextVoteAt=now+30
-                    if not finish.depsWarned then finish.depsWarned=true; warnFinish("Raid vote unavailable: "..tostring(accepted)) end
+            -- Same-option votes toggle off. Never resend an ambiguous or accepted request.
+            if finish.attempt==attempt then
+                if attempt.sent then
+                    finishStatus(ok and ("Vote sent: "..choice) or "Vote send unconfirmed; check results")
+                else
+                    finish.attempt=nil; finish.nextVoteAt=now+(ok and 3 or 30)
+                    finishStatus(ok and "Departure busy" or "Departure unavailable")
+                    if not ok and not finish.depsWarned then finish.depsWarned=true; warnFinish("Raid vote unavailable: "..tostring(accepted)) end
                 end
             end
         end
@@ -1710,6 +1753,55 @@ local function setup()
             DisconnectSendPacketError = true, NetworkTimeout = true,
         }
         local retryableTeleportErrors = { Failure = true, Flooded = true, GameFull = true }
+        local autoExec={enabled=false,queued=false,status="Off"}
+        local function queueAPI()
+            if type(queue_on_teleport)=="function" then return queue_on_teleport end
+            if type(queueonteleport)=="function" then return queueonteleport end
+            if type(syn)=="table" and type(syn.queue_on_teleport)=="function" then return syn.queue_on_teleport end
+        end
+        local function queueContinuation()
+            if not autoExec.enabled or autoExec.queued or not session.alive then return end
+            local queue=queueAPI()
+            if not queue then autoExec.status="Queue API unavailable"; return end
+            local ok,configText=pcall(function() return Window.Config:Export() end)
+            if not ok or type(configText)~="string" or configText=="" then autoExec.status="Config export failed"; return end
+            local loader=string.format([=[
+local universe,uid,minimum,configText,resumeKey,sessionKey,url=%d,%d,%q,%q,%q,%q,%q
+local env=getgenv and getgenv() or shared
+local function versionNumber(v)
+    if type(v)~="string" then return end
+    local a,b,c=v:match("^(%%d+)%%.(%%d+)%%.(%%d+)$")
+    if not a or tonumber(b)>=1000 or tonumber(c)>=1000 then return end
+    return tonumber(a)*1000000+tonumber(b)*1000+tonumber(c)
+end
+local deadline=os.clock()+45
+while not game:IsLoaded() and os.clock()<deadline do task.wait(0.25) end
+if not game:IsLoaded() or game.GameId~=universe then return end
+local players=game:GetService("Players")
+while not players.LocalPlayer and os.clock()<deadline do task.wait(0.25) end
+if not players.LocalPlayer or players.LocalPlayer.UserId~=uid or env[sessionKey] then return end
+local bootKey=sessionKey.."_Boot"
+if env[bootKey] then return end
+env[bootKey]=true
+local ok,err=pcall(function()
+    local source=game:HttpGet(url)
+    assert(type(source)=="string" and source:match("^%%-%%- HollowMoonHub | v"),"Unexpected GitHub source")
+    local version=source:match('local VERSION = "(%%d+%%.%%d+%%.%%d+)"')
+    assert(versionNumber(version) and versionNumber(version)>=versionNumber(minimum),"GitHub source is outdated; upload the current hub")
+    local fn,compileError=loadstring(source)
+    assert(type(fn)=="function",compileError or "GitHub source did not compile")
+    env[resumeKey]=configText
+    fn()
+end)
+env[bootKey]=nil
+env[resumeKey]=nil
+if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
+]=],game.GameId,player.UserId,VERSION,configText,resumeKey,key,"https://raw.githubusercontent.com/Lolnoah101/testing/refs/heads/main/testing")
+            -- A queue is registered only when a real teleport starts, not when enabling the toggle.
+            local queued,err=pcall(queue,loader)
+            if queued and err~=false then autoExec.queued=true; autoExec.status="Queued for arrival"
+            else autoExec.status="Queue rejected" end
+        end
         local function connect(signal, callback)
             local c = signal:Connect(callback)
             table.insert(sessionConnections, c)
@@ -1828,6 +1920,12 @@ local function setup()
         optionalConnect(function() return player.OnTeleport end, function(teleportState, placeId)
             if not session.alive then return end
             local name = enumName(teleportState)
+            if name=="Failed" then
+                autoExec.queued=false
+                autoExec.status=autoExec.enabled and "Teleport failed; awaiting retry" or "Off"
+            elseif name=="Started" or name=="WaitingForServer" or name=="InProgress" or name=="RequestedFromServer" then
+                queueContinuation()
+            end
             if recovery.pending and (placeId == nil or placeId == game.PlaceId) then
                 if name == "Failed" then failed("Teleport failed", false)
                 else status(recovery.reason, "Teleport: " .. tostring(name)) end
@@ -1896,6 +1994,13 @@ local function setup()
         watch("idle", "Anti AFK Status")
         watch("clock", "Idle Time")
         watch("attempt", "Last Idle Input")
+        settings:Toggle({Title="Auto Execute",Flag="SystemAutoExecute",Default=false,
+            Tooltip="Queue the latest configured GitHub hub on normal same-game teleports, with current settings. Requires runtime queue support.",
+            Callback=function(on)
+                autoExec.enabled=on==true
+                autoExec.status=autoExec.enabled and (autoExec.queued and "Queued for arrival" or (queueAPI() and "Ready for teleport" or "Queue API unavailable")) or "Off"
+            end})
+        watch("execute","Auto Execute Status")
         sessionStep = function(now)
             if not session.alive then return end
             if recovery.reconnect and now >= recovery.nextPoll then
@@ -1946,6 +2051,7 @@ local function setup()
             end
             if now >= recovery.nextUI then
                 recovery.nextUI = now + 2
+                show("execute",autoExec.enabled and autoExec.status or "Off")
                 show("reconnect", recovery.reconnect and recovery.reconnectStatus or "Off")
                 show("idle", recovery.idle and recovery.idleStatus or "Off")
                 local idleText = "Off"
@@ -3379,6 +3485,14 @@ local function setup()
         floorCharacter = nil
         floorParams.FilterDescendantsInstances = {}
     end)
+    if resumeConfig then
+        local ok,applied,reason=pcall(function() return Window.Config:Import(resumeConfig) end)
+        resumeConfig=nil
+        if not ok or applied~=true then
+            warn("HollowMoonHub continuation settings unavailable: "..tostring(ok and reason or applied))
+            pcall(function() Window:LoadAutoload() end)
+        end
+    end
     connection = RunService.Heartbeat:Connect(function(dt)
         if not session.alive then return end
         pcall(sessionStep, os.clock())
