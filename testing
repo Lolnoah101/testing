@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.4.47 | Overworld dropped chest collection
+-- HollowMoonHub | v1.5.8 | Heartbeat reward Continue
 -- Server combat rules remain authoritative.
-local VERSION = "1.4.47"
+local VERSION = "1.5.8"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -170,8 +170,95 @@ local function setup()
         if type(observed)=="table" then return math.max(0,tonumber(observed.challenge_key) or 0) end
         return nil
     end
+    -- Concrete modes are resolved inside four priority categories.
+    priority.groups={Raids={"Marines Raid","Fire Clan Raid","Curse City Raid","Ant Hive Raid"},
+        Towers={"Infinite Tower","Elemental Tower"},Quests={"Quests"},["Regular Farm"]={"Regular Farm"}}
+    priority.raidIds={["Marines Raid"]="marines",["Fire Clan Raid"]="fire_clan",["Curse City Raid"]="curse_city",["Ant Hive Raid"]="ant_hive"}
+    priority.towerIds={["Infinite Tower"]="infinite",["Elemental Tower"]="elemental"}
+    function priority.category(name)
+        if priority.raidIds[name] then return "Raids" end
+        if priority.towerIds[name] then return "Towers" end
+        return name
+    end
+    -- Lobby is the only source of raid and tower selections.
+    function priority.raidAllowed(name)
+        local id=priority.raidIds[name]
+        return id~=nil and priority.raid~=nil and priority.raid.base==id
+    end
+    function priority.towerAllowed(name)
+        local id=priority.towerIds[name]
+        return id~=nil and priority.tower~=nil and priority.tower.id==id
+    end
+    function priority.legacyOrder(order)
+        local out={}
+        for _,name in ipairs(order) do out[#out+1]=name end
+        if priority.tower then table.insert(out,math.clamp(priority.tower.rank or 2,1,#out+1),"Towers") end
+        return out
+    end
+    -- Store category order only. Old per-mode orders collapse by first occurrence.
+    function priority.normalizeQueue(value,order)
+        local out,seen={},{}
+        local function append(name)
+            local group=priority.category(name)
+            if priority.groups[group] and not seen[group] then
+                seen[group]=true; out[#out+1]=group
+            end
+        end
+        if type(value)=="table" then
+            for _,name in ipairs(value) do if type(name)=="string" then append(name) end end
+        end
+        for _,group in ipairs(priority.legacyOrder(order)) do append(group) end
+        for _,group in ipairs({"Towers","Raids","Quests","Regular Farm"}) do append(group) end
+        return out
+    end
+    function priority.effectiveOrder(order)
+        return priority.normalizeQueue(priority.queue,order)
+    end
+    -- Resolve a category to its concrete activity without exposing it as a queue row.
+    -- Do not fall back to an unselected mode, even if an availability snapshot is stale.
+    function priority.chooseInGroup(group,available)
+        for _,name in ipairs(priority.groups[group] or {}) do
+            if available[name] and (group~="Raids" or priority.raidAllowed(name))
+                and (group~="Towers" or priority.towerAllowed(name)) then return name end
+        end
+    end
     function priority.choose(order,available)
-        for _,name in ipairs(order) do if available[name] then return name end end
+        for _,group in ipairs(priority.effectiveOrder(order)) do
+            local name=priority.chooseInGroup(group,available)
+            if name then return name end
+        end
+    end
+    function priority.categoryStatus(group)
+        if priority.owner==group then
+            return priority.activity and priority.activity~=group and ("Active: "..priority.activity) or "Active"
+        end
+        if priority.inRun then return "Waiting for current run" end
+        local available,statuses=priority.available or {},priority.availability or {}
+        if group=="Raids" and priority.raid and not priority.raid.enabled then return "Disabled" end
+        if group=="Towers" and priority.tower and not priority.tower.enabled then return "Disabled" end
+        local ready=priority.chooseInGroup(group,available)
+        if ready then return ready==group and "Ready" or ("Ready: "..ready) end
+        if group=="Raids" or group=="Towers" then
+            local firstReason,selectedCount
+            selectedCount=0
+            for _,name in ipairs(priority.groups[group]) do
+                local allowed=group=="Raids" and priority.raidAllowed(name) or group=="Towers" and priority.towerAllowed(name)
+                if allowed then selectedCount=selectedCount+1; firstReason=firstReason or statuses[name] end
+            end
+            if selectedCount==0 then return "No modes selected" end
+            if selectedCount==1 then return firstReason or "Checking" end
+            return firstReason and "No eligible mode" or "Checking"
+        end
+        return statuses[group] or "Checking"
+    end
+    function priority.findActivity(ids,id)
+        for name,value in pairs(ids) do if id==value then return name end end
+    end
+    function priority.raidTarget()
+        return priority.raidIds[priority.activity] or priority.raid.base
+    end
+    function priority.towerTarget()
+        return priority.towerIds[priority.activity] or priority.tower.id
     end
     function priority.questAllowed()
         return workspace:GetAttribute("GamemodeId")=="stage" or priority.owner=="Quests"
@@ -223,11 +310,16 @@ local function setup()
     end
     -- One shared movement/combat controller; the active game mode chooses its owner.
     function farm.mode()
-        if workspace:GetAttribute("GamemodeId") == "raid" then
+        local mode=workspace:GetAttribute("GamemodeId")
+        if mode=="tower" then
+            if priority.tower and priority.tower.farm and priority.tower.ready() then return "tower" end
+            return nil
+        end
+        if mode == "raid" then
             if farm.raidEnabled and farm.raidReady and farm.raidReady() then return "raid" end
             return nil
         end
-        if priority.travelBusy or priority.owner=="Raids" then return nil end
+        if priority.travelBusy or priority.owner=="Raids" or priority.owner=="Towers" then return nil end
         if quest.active then return quest.combat and "quest" or nil end
         if farm.enabled and priority.owner=="Regular Farm" then return "normal" end
         return nil
@@ -235,8 +327,8 @@ local function setup()
     local function movementEnabled(owner)
         if farm.droppedBusy then return false end
         local inRaid = workspace:GetAttribute("GamemodeId") == "raid"
-        local paused = inRaid and farm.raidEnabled and not farm.mode()
-        if not inRaid and (priority.travelBusy or priority.owner=="Raids") then return false end
+        local paused = (inRaid and farm.raidEnabled or workspace:GetAttribute("GamemodeId")=="tower" and priority.tower and priority.tower.farm) and not farm.mode()
+        if not inRaid and (priority.travelBusy or priority.owner=="Raids" or (priority.owner=="Towers" and workspace:GetAttribute("GamemodeId")~="tower")) then return false end
         return (owner == "gold" and state.gold and not paused and not (quest.active and not inRaid and not quest.combat))
             or (owner == "quest" and not inRaid and quest.active and not quest.combat)
             or (owner == "farm" and farm.activeMode ~= nil and farm.mode() == farm.activeMode)
@@ -328,10 +420,10 @@ local function setup()
         local Summons = Window:Tab({ Title = "Summons", Icon = "sparkles", Columns = 2 })
         local selection = Summons:Section({ Title = "Summon Selection", Side = "Left" })
         local actions = Summons:Section({ Title = "Champion Management", Side = "Right" })
-        local labels = { "First King Banner", "Fire Devil Banner", "Wood Sage Banner", "Solo Hunter Banner" }
-        local bannerIds = { [labels[1]]="alien", [labels[2]]="pirate", [labels[3]]="ninja", [labels[4]]="city" }
+        local labels = { "First King Banner", "Fire Devil Banner", "Wood Sage Banner", "Solo Hunter Banner", "Special Grade Banner" }
+        local bannerIds = { [labels[1]]="alien", [labels[2]]="pirate", [labels[3]]="ninja", [labels[4]]="city", [labels[5]]="ant" }
         local boosterIds = { ["Luck Booster"]="luck_booster", ["Super Luck Booster"]="super_luck_booster", ["Ultra Luck Booster"]="ultra_luck_booster" }
-        local amounts = { "1x", "5x", "10x", "Max Summon" }
+        local amounts = { "1x", "5x", "10x", "15x", "20x", "25x", "30x", "40x", "50x", "Max Summon" }
         local boosters = { "None", "Luck Booster", "Super Luck Booster", "Ultra Luck Booster" }
         local banner, amount, booster = labels[1], "10x", "None"
         local controller = { enabled=false, busy=false, generation=0, nextAt=0, pending={}, ruleError=nil }
@@ -366,6 +458,9 @@ local function setup()
             pricing.purchase = optional(services, "ClientPurchaseService")
             pricing.events = optional(services, "ClientLiveEventService")
             pricing.eventRules = optional(sharedModules, "LiveEvents")
+            pricing.banners = optional(config,"BannerConfig")
+            pricing.bannerRules = optional(sharedModules,"BannerRules")
+            pricing.repairRules = optional(sharedModules,"RepairRules")
         end
         local function batchPlan()
             local items, champions = observed("Items"), observed("Champions")
@@ -379,24 +474,25 @@ local function setup()
             local id = bannerIds[banner]
             local boosterId = boosterIds[booster]
             if boosterId and (items[boosterId] or 0) < 1 then return nil, "Selected booster is unavailable." end
-            -- Values verified in the updated capture: base 50 gems, 10 pulls, two +5 upgrades.
-            local cost, limit = 50, 10
-            local extra = observed("ExtraPulls")
-            if type(extra) == "number" then limit = limit + math.max(0, math.floor(extra)) end
-            local repaired = observed("Repaired") or {}
-            for i=1,2 do if repaired["summon_size_" .. i] == true then limit = limit + 5 end end
+            local def=pricing.banners and pricing.banners[id]
+            local rules=pricing.bannerRules
+            if not def or not rules or not pricing.repairRules then return nil,"Summon rules unavailable." end
+            if not rules.isUnlocked(id,{unlocked=observed("UnlockedBanners"),cleared=observed("ClearedBosses"),tutorialStep=observed("TutorialStep")}) then
+                return nil,"Selected banner is locked."
+            end
+            local multiplier,vip=1,false
             if pricing.events and pricing.eventRules then
-                local ok, multiplier = pcall(function()
-                    return pricing.eventRules.multiplier(peek(pricing.events.Running), "banner_pull_cost", id)
-                end)
-                if ok and type(multiplier)=="number" and multiplier>0 then cost=cost*multiplier end
+                local ok,value=pcall(function() return pricing.eventRules.multiplier(peek(pricing.events.Running),"banner_pull_cost",id) end)
+                if ok and type(value)=="number" and value>0 then multiplier=value end
             end
             if pricing.purchase then
-                local ok, owns = pcall(function() return (peek(pricing.purchase.OwnedPasses) or {}).VIP == true end)
-                if ok and owns then cost=cost*0.9 end
+                local ok,value=pcall(function() return (peek(pricing.purchase.OwnedPasses) or {}).VIP==true end)
+                vip=ok and value==true
             end
-            cost=math.max(1,math.floor(cost+0.5))
-            local affordable=math.floor((items.gems or 0)/cost)
+            local extra=pricing.repairRules.extraPulls(observed("Repaired"),observed("ExtraPulls"))
+            local limit=rules.maxPulls(def,extra)
+            local cost=math.max(1,rules.pullCost(def,vip,multiplier))
+            local affordable=math.floor((items[def.pullCurrency] or 0)/cost)
             local max=math.min(affordable,limit,room)
             if max<1 then return nil,"Not enough gems or storage for a summon." end
             local requested=amount=="Max Summon" and max or tonumber(amount:match("^%d+"))
@@ -526,18 +622,48 @@ local function setup()
         local Raids=Lobby:SubTab({Title="Raids",Icon="shield"})
         local card=Raids:Section({Title="Raid Selection",Side="Left"})
         local raid={enabled=false,base="marines",tier=1,nextAt=0,revision=0}
+        local function raidRules()
+            if not raid.rules then raid.rules={run=require(child(config,"RaidRun")),mode=require(child(config,"RaidMode")),
+                party=require(child(sharedModules,"PartyRules")),rewards=require(child(sharedModules,"WeeklyChallengeRewards")),
+                context=require(child(services,"ClientQuestContext")),quests=require(child(config,"Quests"))} end
+            return raid.rules
+        end
+        -- The raid selector WithKey switch previews rewards only. Both reward modes use the same entry request.
+        -- Keys and free chests affect chest eligibility, not admission.
+        function priority.raidResources(base,tier)
+            if peek(data.Status)~="ready" then return false,"Loading raid inventory" end
+            local r=raidRules(); local count=priority.keys()
+            if count==nil then return false,"Waiting for Raid Keys" end
+            local ctx=peek(r.context); if not ctx then return false,"Loading raid access" end
+            local days=data.Fusion.RaidFreeChestDays and peek(data.Fusion.RaidFreeChestDays)
+            local free=false
+            if type(days)=="table" then
+                local day=r.quests.dailyCurrentDay(workspace:GetServerTimeNow())
+                free=r.rewards.freeChestReady(r.rewards.keysOf(count,days),base,day,r.party.hasFreeChest(r.party.challengeAccess(ctx)))
+            end
+            local allowance=data.Fusion.RaidAllowance
+            if not allowance then return false,"Raid allowance unavailable" end
+            local now=math.floor(workspace:GetServerTimeNow())
+            local left=r.run.allowanceLeft(peek(allowance),now)
+            priority.show("Allowance",left)
+            -- User policy: stop automatic farming at zero wins, including progression-exempt clears.
+            if left<=0 then
+                return false,"Allowance refills in "..r.party.raidWaitClock(r.run.allowanceRefillIn(now))
+            end
+            return true,(free and "Free chest ready" or (count>0 and "With key" or "No key")).." | "..tostring(left).." wins left"
+        end
         priority.raid=raid
-        function priority.raidAvailable(now)
+        function priority.raidAvailable(now,base)
+            base=base or raid.base
             if not raid.enabled then return false,"Auto Start Raid off" end
-            local keys=priority.keys()
-            if keys==nil then return false,"Waiting for key inventory" end
-            if keys<1 then return false,"No Raid Keys" end
+            local resources,resourceReason=priority.raidResources(base,raid.tier)
+            if not resources then return false,resourceReason end
             if raid.failed then return false,"Raid controller error" end
             if now<(raid.deferUntil or 0) then return false,"Raid start cooldown" end
             if not raid.deps then raid.deps={lobby=require(child(services,"ClientLobbyService")),offers=require(child(services,"ClientRaidOfferService")),
                 rules=require(child(sharedModules,"PartyRules")),quests=require(child(services,"ClientQuestContext"))} end
             local d=raid.deps; local lobby=peek(d.lobby.CurrentLobby)
-            local plan,reason=d.rules.chooseChallenge(raid.base,raid.tier,peek(d.quests),peek(data.Fusion.HighestRaidTier),peek(d.offers.OfferedPairs) or {})
+            local plan,reason=d.rules.chooseChallenge(base,raid.tier,peek(d.quests),peek(data.Fusion.HighestRaidTier),peek(d.offers.OfferedPairs) or {})
             if not plan then return false,reason or "Raid unavailable" end
             if lobby and (lobby.leaderUserId~=player.UserId or lobby.state~="selecting" or lobby.gamemodeId~="raid") then
                 return false,"Another lobby is active"
@@ -549,11 +675,11 @@ local function setup()
             if raid.selectionSent and not raid.readySent and now-raid.selectionSent>18 then
                 raid.selectionSent=nil; raid.deferUntil=now+20; return false,"Raid selection not confirmed"
             end
-            return true,"Ready to raid"
+            return true,resourceReason
         end
-        local names={Marines="marines",["Curse City"]="curse_city"}
+        local names={Marines="marines",["Curse City"]="curse_city",["Fire Clan"]="fire_clan",["Ant Hive"]="ant_hive"}
         local function changed() raid.revision=raid.revision+1; raid.nextAt=0; raid.failed=false; raid.selectionSent=nil; raid.readySent=nil; raid.deferUntil=nil; priority.nextAt=0 end
-        card:Dropdown({Title="Raid",Values={"Marines","Curse City"},Default="Marines",Flag="LobbyRaidSelection",Callback=function(v)
+        card:Dropdown({Title="Raid",Values={"Marines","Fire Clan","Curse City","Ant Hive"},Default="Marines",Flag="LobbyRaidSelection",Callback=function(v)
             if names[v] then raid.base=names[v]; changed() end
         end})
         -- Match ChallengeSummary.list: unlocked numbered tiers plus the next preview,
@@ -842,6 +968,108 @@ local function setup()
         end
         -- End-of-run votes and reward dismissal are independent of raid-start automation.
         local finish = {autoContinue=false,returnToLobby=false,retry=false,nextTier=false,nextAt=0}
+        local t={id="infinite",enabled=false,farm=false,claim=false,returnEnabled=false,rank=2,revision=0,nextAt=0}
+        priority.tower=t
+        local watchers={}
+        function t.show(name,value)
+            local w=watchers[name]; value=tostring(value or "—")
+            if w and w.last~=value and pcall(function() w.element:SetValue(value) end) then w.last=value end
+        end
+        local function towerChanged() t.revision=t.revision+1; t.nextAt=0; t.deferUntil=nil; priority.nextAt=0 end
+        function t.buildUI()
+            local Towers=Lobby:SubTab({Title="Towers",Icon="layers"})
+            local tc=Towers:Section({Title="Tower Selection",Side="Left"})
+            local tw=Towers:Section({Title="Tower Progress",Side="Right"})
+            for _,name in ipairs({"Status","Claims Left","Best Infinite Floor","Last Cleared","Tired Champions"}) do watchers[name]={element=tw:Label({Text=name,Value="—"})} end
+            tc:Dropdown({Title="Tower",Values={{Title="Infinite Tower",Value="infinite"},{Title="Elemental Tower",Value="elemental"}},Default="infinite",Flag="LobbyTowerSelection",Callback=function(v)
+            if v=="infinite" or v=="elemental" then t.id=v; towerChanged() end
+        end})
+        tc:Toggle({Title="Auto Start Tower",Flag="LobbyAutoStartTower",Default=false,Callback=function(on) t.enabled=on==true; towerChanged() end})
+        tc:Toggle({Title="Auto Farm Tower",Flag="LobbyAutoFarmTower",Default=false,Callback=function(on) t.farm=on==true end})
+        tc:Toggle({Title="Auto Claim Tower Rewards",Flag="LobbyAutoClaimTower",Default=false,Callback=function(on) t.claim=on==true; t.claimRetryAt=0 end})
+        tc:Toggle({Title="Auto Return",Flag="LobbyTowerAutoReturn",Default=false,Callback=function(on) t.returnEnabled=on==true end})
+        end
+        local function towerDeps()
+            if not t.deps then t.deps={mode=require(child(config,"TowerMode")),rewards=require(child(sharedModules,"TowerRewards")),dailies=require(child(child(config,"Quests"),"Dailies")),context=require(child(services,"ClientQuestContext")),lobby=require(child(services,"ClientLobbyService"))} end
+            return t.deps
+        end
+        function t.available(now,id)
+            id=id or t.id
+            if not t.enabled then return false,"Auto Start off" end
+            if now<(t.deferUntil or 0) then return false,"Start cooldown" end
+            if peek(data.Status)~="ready" then return false,"Loading player data" end
+            local d=towerDeps(); local ctx=peek(d.context)
+            if not ctx or not d.mode.isOpen(id,ctx) then return false,"Tower locked" end
+            if peek(d.lobby.CurrentLobby) then return false,"Another lobby active" end
+            local equipped=peek(data.Fusion.EquippedChampions)
+            if type(equipped)~="table" or #equipped==0 then return false,"Equip champions" end
+            if id=="elemental" then
+                local day=d.dailies.currentDay(workspace:GetServerTimeNow())
+                local claims=peek(data.Fusion.TowerClaims); local fatigue=peek(data.Fusion.TowerFatigue)
+                local left=d.rewards.claimsLeft(claims,day)
+                if left<1 then return false,"No daily claims left" end
+                if not d.rewards.mayEnter(d.mode.getTower(id),fatigue,equipped,day) then return false,"Equipped champions tired" end
+            end
+            return true,"Ready to enter"
+        end
+        function t.ready()
+            local snapshot=finish.snapshot
+            if t.result or (snapshot and snapshot.gamemodeId=="tower" and snapshot.status~="ongoing") then return false end
+            local obj=RS:FindFirstChild("GamemodeState")
+            if not obj then return false end
+            local d=towerDeps(); local climb=obj:GetAttribute(d.mode.CLIMB_ATTRIBUTE)
+            return type(climb)~="number" or workspace:GetServerTimeNow()-climb>=d.mode.FLOOR_BREAK_SECONDS
+        end
+        function t.step(now)
+            if not session.alive or now<t.nextAt or peek(data.Status)~="ready" then return end
+            t.nextAt=now+1
+            local d=towerDeps(); local mode=workspace:GetAttribute("GamemodeId")
+            local day=d.dailies.currentDay(workspace:GetServerTimeNow())
+            local claims=peek(data.Fusion.TowerClaims); local fatigue=peek(data.Fusion.TowerFatigue)
+            local equipped=peek(data.Fusion.EquippedChampions) or {}; local stats=peek(data.Fusion.Stats) or {}
+            t.show("Claims Left",d.rewards.claimsLeft(claims,day)); t.show("Tired Champions",#d.rewards.tiredOf(fatigue,equipped,day)); t.show("Best Infinite Floor",stats.HighestTowerFloor or 0)
+            if mode=="tower" then
+                t.departAt=nil
+                local result=t.result; local claim=result and result.claim
+                t.show("Last Cleared",result and result.lastCleared or "—")
+                if not result then t.show("Status",t.ready() and "Tower running" or "Floor transition"); return end
+                if not claim or claim.claimed then t.show("Status",claim and "Rewards claimed" or "First-clear rewards handled by game"); return end
+                if claim.block then t.show("Status","Claim blocked: "..tostring(claim.block)); return end
+                if not t.claim then t.show("Status","Claim rewards manually"); return end
+                if t.claimBusy or now<(t.claimRetryAt or 0) then return end
+                if t.claimSent==result.runId then t.show("Status","Claim unconfirmed; check results"); return end
+                t.claimBusy=true; t.claimSent=result.runId; t.show("Status","Claiming tower rewards")
+                task.spawn(function()
+                    local ok,res=pcall(function() return network.Tower_Claim:InvokeServer(result.runId) end)
+                    t.claimBusy=false
+                    if not session.alive or t.result~=result then return end
+                    if ok and type(res)=="table" and type(res.claim)=="table" then
+                        result.claim=res.claim; if res.paid then result.rewards=res.paid end
+                        if not res.claim.claimed then t.show("Status","Claim not confirmed; check results") end
+                    else t.show("Status","Claim request failed; check results") end
+                end)
+                return
+            end
+            if mode~="overworld" then t.show("Status","Waiting for overworld"); return end
+            if t.result then t.result=nil; t.claimSent=nil end
+            if t.departAt then
+                if now-t.departAt<30 then t.show("Status","Waiting for tower arrival"); return end
+                t.departAt=nil; t.deferUntil=now+30
+            end
+            local target=priority.towerTarget()
+            local allowed,why=t.available(now,target)
+            t.show("Status",why)
+            if not allowed or not priority.towerAllowed(priority.activity) or priority.owner~="Towers" or t.busy or priority.travelBusy or farm.droppedBusy or quest.active then return end
+            local rev,id=t.revision,target; t.busy=true
+            task.spawn(function()
+                if not session.alive or not t.enabled or rev~=t.revision or priority.owner~="Towers" or priority.towerTarget()~=id or not priority.towerAllowed(priority.activity) then t.busy=false; return end
+                local ok,accepted,reason=pcall(function() return network.Tower_Start:InvokeServer(id) end)
+                t.busy=false
+                if not session.alive then return end
+                if ok and accepted then t.departAt=os.clock(); t.show("Status","Start accepted; awaiting arrival")
+                else t.deferUntil=os.clock()+30; t.show("Status","Start refused: "..tostring(reason or accepted)) end
+            end)
+        end
         -- The same replicated intermission attribute used by the native card UI.
         -- Match-results snapshots are subscribed below even when completion toggles are off.
         function farm.raidReady()
@@ -895,11 +1123,14 @@ local function setup()
             end
         end
         subscribe(network.Gamemode_RunReset,function(runId)
-            clearFinish(runId); quest.stageResult=nil
+            clearFinish(runId); quest.stageResult=nil; t.result=nil; t.claimSent=nil; t.claimBusy=false
             chestState.attempts={}; chestState.nextAt=0; farm.chestBusy=false; priority.lastChestAt=nil
         end)
+        if network.Tower_Result then subscribe(network.Tower_Result,function(result)
+            if type(result)=="table" and result.runId~=nil then t.result=result end
+        end) end
         subscribe(network.MatchResults_Snapshot,function(snapshot)
-            if type(snapshot)~="table" or (snapshot.gamemodeId~="raid" and snapshot.gamemodeId~="stage") or snapshot.runId==nil then return end
+            if type(snapshot)~="table" or (snapshot.gamemodeId~="raid" and snapshot.gamemodeId~="stage" and snapshot.gamemodeId~="tower") or snapshot.runId==nil then return end
             if finish.runId~=snapshot.runId then clearFinish(snapshot.runId) end
             finish.snapshot=snapshot
             if snapshot.gamemodeId=="stage" then quest.stageResult=snapshot end
@@ -937,8 +1168,8 @@ local function setup()
                     if button and button:IsA("GuiButton") and button.Active and shown(button,screen) then
                         active=true
                         local prompt=button.Parent:FindFirstChild("ContinuePrompt",true)
-                        -- The reward prompt fades in instead of changing Visible.
-                        if prompt and prompt:IsA("TextLabel") and shown(prompt,screen) and prompt.TextTransparency<=0.25 then
+                        -- Respond as the prompt starts fading in, not when nearly opaque.
+                        if prompt and prompt:IsA("TextLabel") and shown(prompt,screen) and prompt.TextTransparency<0.95 then
                             return button,true
                         end
                     end
@@ -946,28 +1177,68 @@ local function setup()
             end
             return nil,active
         end
+        function priority.scanActivities(now,questOK,completedRaid,completedTier)
+            local available={Quests=questOK,["Regular Farm"]=farm.enabled}
+            local statuses={Quests=not quest.enabled and "Disabled" or (not quest.selected and "Select a quest" or (questOK and "Ready" or "Completed / blocked")),
+                ["Regular Farm"]=farm.enabled and "Ready" or "Disabled"}
+            for name,id in pairs(priority.raidIds) do
+                local enabled=raid.enabled and priority.raidAllowed(name)
+                local ok,ready,reason=true,false,raid.enabled and "Not selected" or "Disabled"
+                if enabled then
+                    if completedRaid==id then ok,ready,reason=pcall(priority.raidResources,id,completedTier)
+                    else ok,ready,reason=pcall(priority.raidAvailable,now,id) end
+                end
+                available[name]=ok and ready==true
+                statuses[name]=ok and (reason or (available[name] and "Ready" or "Unavailable")) or tostring(ready)
+            end
+            for name,id in pairs(priority.towerIds) do
+                local ok,ready,reason=true,false,t.enabled and "Not selected" or "Disabled"
+                if t.enabled and priority.towerAllowed(name) then ok,ready,reason=pcall(t.available,now,id) end
+                available[name]=ok and ready==true
+                statuses[name]=ok and (reason or (available[name] and "Ready" or "Unavailable")) or tostring(ready)
+            end
+            return available,statuses
+        end
         local function resultChoice(snapshot)
+            if snapshot.gamemodeId=="tower" then
+                if not t.returnEnabled or not t.result or t.result.runId~=snapshot.runId or t.claimBusy then return nil end
+                local claim=t.result.claim
+                if claim and not claim.claimed and not claim.block then return nil end
+                return "lobby"
+            end
             if snapshot.gamemodeId=="stage" then
                 if quest.enabled and quest.stageActivity and snapshot.activityId==quest.stageActivity then return "lobby" end
                 return nil
             end
-            -- Raid Keys are reward-chest keys. This is a user-selected loop policy, not an entry requirement.
+            -- Recheck the live hourly allowance and priority before retry/next.
+            -- Keyless small-chest raids remain eligible while wins are available.
             if finish.retry or finish.nextTier or (raid.enabled and priority.autoReturn) then
-                local keys=priority.keys()
-                if keys==nil then return nil end
-                if keys<1 then return "lobby" end
-                local higher=priority.choose(priority.order,{Raids=true,["Regular Farm"]=farm.enabled,Quests=quest.enabled and quest.selected~=nil and quest.runnable==true})
-                if higher and higher~="Raids" then return "lobby" end
+                local r=raidRules(); local base,tier=r.run.parseActivityId(snapshot.activityId or "")
+                if finish.nextTier and snapshot.status=="victory" and snapshot.nextActivityId then
+                    local nextBase,nextTier=r.run.parseActivityId(snapshot.nextActivityId)
+                    if nextBase then base,tier=nextBase,nextTier end
+                end
+                if not base or not tier or priority.keys()==nil then return finish.returnToLobby and "lobby" or nil end
+                if not priority.raidResources(base.id,tier) then return "lobby" end
+                if raid.enabled then
+                    local current=priority.findActivity(priority.raidIds,base.id)
+                    local available=priority.scanActivities(os.clock(),quest.enabled and quest.selected~=nil and quest.runnable==true,base.id,tier)
+                    local higher=priority.choose(priority.order,available)
+                    if higher~=current then return "lobby" end
+                end
             end
             if finish.nextTier and snapshot.status=="victory" and type(snapshot.nextActivityId)=="string" and snapshot.nextActivityId~=""
                 and (snapshot.nextGamemodeId==nil or snapshot.nextGamemodeId=="raid") then return "next" end
             if finish.retry and snapshot.noRetry~=true then return "retry" end
-            if finish.returnToLobby or (snapshot.noRetry==true and finish.retry and raid.enabled and priority.autoReturn) then return "lobby" end
+            if finish.returnToLobby or (snapshot.noRetry==true and finish.retry and raid.enabled) then return "lobby" end
         end
         raidFinishStep=function(now)
-            if not session.alive or now<finish.nextAt then return end
-            finish.nextAt=now+0.25
-            local wantsVote=finish.returnToLobby or finish.retry or finish.nextTier or (raid.enabled and priority.autoReturn) or (quest.enabled and quest.stageActivity~=nil)
+            if not session.alive then return end
+            local voteDue=now>=finish.nextAt
+            -- Reward input checks run on every Heartbeat; keep the raid vote cadence unchanged.
+            if not finish.autoContinue and not voteDue then return end
+            if voteDue then finish.nextAt=now+0.25 end
+            local wantsVote=finish.returnToLobby or finish.retry or finish.nextTier or (raid.enabled and priority.autoReturn) or (quest.enabled and quest.stageActivity~=nil) or t.returnEnabled
             if not finish.autoContinue and not wantsVote then return end
             local button,popupActive=rewardTarget()
             if popupActive then finish.lastPopupAt=now end
@@ -975,7 +1246,9 @@ local function setup()
                 if button~=finish.popup then
                     finish.popup=button; finish.popupAt=now; finish.popupAttempts=0
                 end
-                if button and now-finish.popupAt>=2 and (finish.popupAttempts or 0)<2 then
+                -- Native input can ignore an early press during its short opening cooldown.
+                -- Try promptly, then retry at most five more times without spamming every frame.
+                if button and (finish.popupAttempts or 0)<6 and ((finish.popupAttempts or 0)==0 or now-finish.popupAt>=0.15) then
                     finish.popupAt=now; finish.popupAttempts=(finish.popupAttempts or 0)+1
                     if type(firesignal)=="function" then
                         -- Activate only the existing reward hitbox; do not hide the UI or fake reward acknowledgements.
@@ -986,15 +1259,19 @@ local function setup()
                     end
                 end
             end
+            if not voteDue then return end
             local currentMode=workspace:GetAttribute("GamemodeId")
             if not wantsVote then finishStatus("Off"); return end
-            if currentMode~="raid" and currentMode~="stage" then finishStatus("Waiting for a run"); return end
+            if currentMode~="raid" and currentMode~="stage" and currentMode~="tower" then finishStatus("Waiting for a run"); return end
             if farm.chestBusy or (currentMode=="raid" and priority.lastChestAt and now-priority.lastChestAt<3) then finishStatus("Collecting chests"); return end
             if popupActive or (finish.lastPopupAt and now-finish.lastPopupAt<1) then finishStatus("Waiting for reward Continue"); return end
             local snapshot,vote=finish.snapshot,finish.vote
             if not snapshot or snapshot.gamemodeId~=currentMode then finishStatus("Waiting for result snapshot"); return end
             if not finish.completedAt or now-finish.completedAt<2 or snapshot.status=="ongoing" then finishStatus("Run in progress"); return end
             if snapshot.chestWaiting==true then finishStatus("Server waiting for chest"); return end
+            if type(snapshot.continueReadyAt)=="number" and workspace:GetServerTimeNow()<snapshot.continueReadyAt then
+                finishStatus("Waiting for results cooldown"); return
+            end
             if snapshot.status~="victory" and snapshot.status~="defeat" and snapshot.status~="outOfTime" then finishStatus("Unknown result status"); return end
             if vote then
                 if vote.phase and vote.phase~="idle" and vote.phase~="counting" then finishStatus("Vote phase: "..tostring(vote.phase)); return end
@@ -1126,23 +1403,25 @@ local function setup()
             end
         end
         raidStep=function(now)
-            if not session.alive or not raid.enabled or raid.failed or raid.busy or farm.droppedBusy or (priority.keys() or 0)<1 or priority.owner~="Raids" or priority.travelBusy or quest.active or now<raid.nextAt or peek(data.Status)~="ready" then return end
+            if not session.alive or not raid.enabled or raid.failed or raid.busy or farm.droppedBusy or priority.owner~="Raids" or priority.travelBusy or quest.active or now<raid.nextAt or peek(data.Status)~="ready" then return end
+            local base=priority.raidTarget()
+            if not priority.raidAllowed(priority.activity) or not priority.raidResources(base,raid.tier) then return end
             -- Only the public overworld has the normal raid lobby flow.
             if workspace:GetAttribute("GamemodeId")~="overworld" then return end
             raid.nextAt=now+2; raid.busy=true; local rev=raid.revision
             task.spawn(function()
                 local ok,err=pcall(function()
-                    if not session.alive or not raid.enabled or raid.revision~=rev or farm.droppedBusy or priority.owner~="Raids" or (priority.keys() or 0)<1 then return end
+                    if not session.alive or not raid.enabled or raid.revision~=rev or farm.droppedBusy or priority.owner~="Raids" or priority.raidTarget()~=base or not priority.raidAllowed(priority.activity) or not priority.raidResources(base,raid.tier) then return end
                     if not raid.deps then raid.deps={lobby=require(child(services,"ClientLobbyService")),offers=require(child(services,"ClientRaidOfferService")),
                         rules=require(child(sharedModules,"PartyRules")),quests=require(child(services,"ClientQuestContext"))} end
                     local d=raid.deps; local lobby=peek(d.lobby.CurrentLobby)
-                    local plan=d.rules.chooseChallenge(raid.base,raid.tier,peek(d.quests),peek(data.Fusion.HighestRaidTier),peek(d.offers.OfferedPairs) or {})
+                    local plan=d.rules.chooseChallenge(base,raid.tier,peek(d.quests),peek(data.Fusion.HighestRaidTier),peek(d.offers.OfferedPairs) or {})
                     if not plan then return end -- unoffered, locked or unavailable: wait for native eligibility
                     if lobby and (lobby.leaderUserId~=player.UserId or lobby.state~="selecting" or lobby.gamemodeId~="raid") then return end
                     local gd=lobby and lobby.gamemodeData
-                    if not gd or gd.baseId~=raid.base or gd.tier~=raid.tier then
+                    if not gd or gd.baseId~=base or gd.tier~=raid.tier then
                         if raid.selectionSent then return end
-                        raid.selectionSent=now; network.Lobby_SetChosenChallenge:FireServer(raid.base,raid.tier); return
+                        raid.selectionSent=now; network.Lobby_SetChosenChallenge:FireServer(base,raid.tier); return
                     end
                     if table.find(lobby.readyUserIds or {},player.UserId) then return end
                     local ready=peek(d.lobby.ReadyStatus)
@@ -1162,13 +1441,18 @@ local function setup()
         local Merchants = Lobby:SubTab({ Title = "Merchants", Icon = "shopping-cart" })
         local shops = {
             { id="GoldMerchant", title="Gold Merchant", side="Left", itemsFlag="MiscGoldMerchantItems", toggleFlag="MiscAutoBuyGoldMerchant",
-                entries={{"Alien Fruit","alien_fruit"},{"Tide Fruit","pirate_fruit"},{"Elemental Fruit","ninja_fruit"},{"Cursed Fruit","city_fruit"},
-                    {"Auto Abilities","auto_abilities",true},{"Team Slot","gold_team_slot",true},{"Team Slot II","gold_team_slot_2",true}} },
+                entries={{"Alien Fruit","alien_fruit"},{"Tide Fruit","pirate_fruit"},{"Elemental Fruit","ninja_fruit"},{"Cursed Fruit","city_fruit"},{"Amber Fruit","ant_fruit"},
+                    {"Auto Abilities","auto_abilities",true},{"Team Slot","gold_team_slot",true},{"Team Slot II","gold_team_slot_2",true},
+                    {"Summon Size I","summon_size_1",true},{"Summon Size II","summon_size_2",true},
+                    {"Summon Size III","summon_size_3",true},{"Summon Size IV","summon_size_4",true},
+                    {"Summon Size V","summon_size_5",true},{"Summon Size VI","summon_size_6",true}} },
             { id="ShardMerchant", title="Shard Merchant", side="Right", itemsFlag="LobbyShardMerchantItems", toggleFlag="LobbyAutoBuyShardMerchant",
                 entries={{"Gems","gems"},{"Luck Booster","luck_booster"},{"Super Luck Booster","super_luck_booster"},{"Trait Tokens","trait_tokens"}} },
             { id="RaidMerchant", title="Raid Merchant", side="Left", itemsFlag="LobbyRaidMerchantItems", toggleFlag="LobbyAutoBuyRaidMerchant",
                 entries={{"Trait Tokens","trait_tokens"},{"Cosmic Fruit","secret_fruit"},{"Luck Booster","luck_booster"},{"Shiny Token","shiny_token"},
                     {"Summon Size I","summon_size_1",true},{"Summon Size II","summon_size_2",true}} },
+            { id="TowerMerchant", title="Tower Merchant", side="Right", itemsFlag="LobbyTowerMerchantItems",toggleFlag="LobbyAutoBuyTowerMerchant",
+                entries={{"Stat Reroll","stat_reroll"},{"Stat Lock","stat_lock"},{"Gold Booster","gold_booster"},{"XP Booster","xp_booster"},{"Damage Booster","damage_booster"}} },
         }
         local buyer = { nextAt=0, cursor=0, busy=false, dependencies=nil, pending=nil }
         local function merchantNotice(shop,message)
@@ -1219,6 +1503,9 @@ local function setup()
             local dep=merchantDependencies()
             local catalog=dep.catalog
             local native=assert(catalog.get(shop.id),"Merchant catalog unavailable: "..shop.id)
+            dep.release=dep.release or require(child(sharedModules,"MerchantRelease"))
+            dep.context=dep.context or require(child(services,"ClientQuestContext"))
+            if not dep.release.sellsTo(shop.id,peek(dep.context)) then return nil end
             local serverNow=workspace:GetServerTimeNow()
             local liveClose=native.liveClosesAtKey and workspace:GetAttribute(native.liveClosesAtKey)
             if type(liveClose)=="number" then
@@ -1232,7 +1519,9 @@ local function setup()
                     if upgrade then
                         if not repaired[id] then
                             local plan=dep.repairRules.planRepair(repaired,cleared,items,id)
-                            if plan and dep.repairs.currencyOf(plan)==native.currencyId then return {name=name,id=id,upgrade=true} end
+                            if plan and dep.repairs.currencyOf(plan)==native.currencyId then
+                                return {name=name,id=id,upgrade=true}
+                            end
                         end
                     else
                         for index,offer in ipairs(native.offers) do
@@ -1324,23 +1613,80 @@ local function setup()
             end})
         local QuestsTab = Misc:SubTab({Title="Quests", Icon="scroll-text"})
         local PriorityTab=Misc:SubTab({Title="Priority",Icon="list-ordered"})
-        local priorityCard=PriorityTab:Section({Title="Activity Priority",Side="Left"})
+        local priorityCard=PriorityTab:Section({Title="Activity Queue",Side="Left"})
         local returnCard=PriorityTab:Section({Title="Farm Map",Side="Right"})
+        -- Old settings migrate to the category queue; saved category order takes precedence.
         local permutations={
             {"Raids","Regular Farm","Quests"},{"Raids","Quests","Regular Farm"},
             {"Regular Farm","Raids","Quests"},{"Regular Farm","Quests","Raids"},
             {"Quests","Raids","Regular Farm"},{"Quests","Regular Farm","Raids"}}
-        local ordersById,orderOptions={},{}
-        for i,order in ipairs(permutations) do
-            local id=tostring(i); ordersById[id]=order
-            orderOptions[i]={Title=table.concat(order," > "),Value=id}
+        local function orderId()
+            for i,order in ipairs(permutations) do
+                if table.concat(order,"|")==table.concat(priority.order,"|") then return tostring(i) end
+            end
+            return "1"
         end
-        priorityCard:Dropdown({Title="Priority Order",Values=orderOptions,Default="1",Flag="MiscPriorityOrder",Callback=function(v)
-            if ordersById[v] then priority.order=ordersById[v]; priority.nextAt=0 end
+        local buttons={}
+        priority.availability={}
+        function priority.refreshQueue()
+            for i,name in ipairs(priority.effectiveOrder(priority.order)) do
+                local status=priority.categoryStatus(name)
+                local row=buttons[i]
+                if row then
+                    local title=tostring(i)..". "..name
+                    if row.title~=title then row.element:SetTitle(title); row.title=title end
+                    priority.show("QueueStatus"..i,status)
+                end
+            end
+        end
+        local function changedQueue()
+            priority.nextAt=0
+            priority.nextWatch=0
+            priority.refreshQueue()
+        end
+        local function moveActivity(index)
+            local ordered=priority.effectiveOrder(priority.order)
+            if index<1 or index>#ordered or #ordered<2 then return end
+            local other=index==1 and 2 or index-1
+            ordered[other],ordered[index]=ordered[index],ordered[other]
+            priority.queue=ordered
+            changedQueue(); Window.Config:Touch()
+        end
+        Window.Config:Register("MiscPriorityOrder",{
+            Save=function() return orderId() end,
+            Load=function(_,v)
+                if permutations[tonumber(v) or 0] then priority.order=permutations[tonumber(v)]; changedQueue() end
+            end,
+        })
+        Window.Config:Register("MiscTowerPriority",{
+            Save=function() return tostring(priority.tower.rank or 2) end,
+            Load=function(_,v)
+                local n=tonumber(v)
+                if n and n%1==0 and n>=1 and n<=4 then priority.tower.rank=n; changedQueue() end
+            end,
+        })
+        Window.Config:Register("MiscDetailedActivityOrder",{
+            Save=function() return priority.queue or false end,
+            Load=function(_,v)
+                priority.queue=type(v)=="table" and priority.normalizeQueue(v,priority.order) or nil; changedQueue()
+            end,
+        })
+        priorityCard:Label({Text="First available category wins. Tap the top row to move it down, or a lower row to move it up."})
+        local initialOrder=priority.effectiveOrder(priority.order)
+        for i=1,#initialOrder do
+            local index=i
+            buttons[i]={element=priorityCard:Button({Title=tostring(i)..". "..initialOrder[i],
+                Icon=i==1 and "arrow-down" or "arrow-up",Style="Ghost",Callback=function() moveActivity(index) end})}
+            priority.labels["QueueStatus"..i]={element=priorityCard:Label({Text="Status",Value="—"})}
+        end
+        priorityCard:Button({Title="Use recommended order",Icon="list-ordered",Style="Ghost",Callback=function()
+            priority.queue={"Towers","Raids","Quests","Regular Farm"}
+            changedQueue(); Window.Config:Touch()
         end})
-        for i=1,3 do local name=tostring(i).." Priority"; priority.labels[name]={element=priorityCard:Label({Text=name,Value=priority.order[i]})} end
+        priority.refreshQueue()
         priority.labels.Activity={element=priorityCard:Label({Text="Active Activity",Value="—"})}
         priority.labels.Keys={element=priorityCard:Label({Text="Raid Keys",Value="—"})}
+        priority.labels.Allowance={element=priorityCard:Label({Text="Raid Wins Left",Value="—"})}
         priority.labels.Raid={element=priorityCard:Label({Text="Raid Status",Value="—"})}
         local maps={{Title="Previous Farm Map",Value="previous"}}
         for _,id in ipairs(overworld.getReleasedWorldIds()) do maps[#maps+1]={Title=overworld.getAreaName(id) or id,Value=id} end
@@ -1418,7 +1764,8 @@ local function setup()
             { title = "Auto Claim Daily", flag = "MiscAutoClaimDaily", remote = "ClaimDailyBonus" },
             { title = "Auto Claim Milestones", flag = "MiscAutoClaimMilestones", remote = "ClaimAllMilestones" },
             { title = "Auto Claim Champion Pass Rewards", flag = "MiscAutoClaimChampionPass", remote = "ClaimAllSeasonPass" },
-            { title = "Auto Claim Index", flag = "MiscAutoClaimIndex", remote = "ClaimDiscovery", individual = true },
+            { title = "Auto Claim Index", flag = "MiscAutoClaimIndex", remote = "ClaimAllDiscoveries", acceptTruthy=true },
+            { title = "Auto Claim Weekly Quests", flag = "MiscAutoClaimWeeklyQuests", remote = "ClaimQuest", individual = true },
         }
         local function observed(name)
             local value = data.Fusion[name]
@@ -1472,13 +1819,30 @@ local function setup()
             end
         end
         jobs[4].prepare = function()
-            local logic = sharedLogic("DiscoveryRewards")
+            local readyData=require(child(services,"ClientIndexRewards"))
             return function()
-                local discovered, claimed = observed("DiscoveredCharacters"), observed("ClaimedDiscoveries")
-                if type(discovered) ~= "table" or type(claimed) ~= "table" then return nil end
-                local ready = logic.ready(discovered, claimed)
-                local ids = ready and ready.ids
-                if type(ids) == "table" and type(ids[1]) == "string" then return ids[1] end
+                local ready=peek(readyData)
+                if type(ready)~="table" or (ready.count or 0)<1 then return nil end
+                local keys={}
+                for _,id in ipairs(ready.discoveries.ids) do keys[#keys+1]="normal:"..id end
+                for _,id in ipairs(ready.shinies.ids) do keys[#keys+1]="shiny:"..id end
+                for _,entry in ipairs(ready.tiers) do keys[#keys+1]="tier:"..tostring(entry.trackId)..":"..tostring(entry.tier) end
+                table.sort(keys); return table.concat(keys,"|")
+            end
+        end
+        jobs[5].prepare = function()
+            local catalog=require(child(config,"Quests")); local logic=sharedLogic("QuestLogic")
+            local context=require(child(services,"ClientQuestContext")); local weekly={}
+            for _,line in pairs(catalog.getAllLines()) do
+                if line.weekly then for _,id in ipairs(line.quests) do weekly[#weekly+1]=id end end
+            end
+            table.sort(weekly)
+            return function()
+                local ctx=peek(context)
+                if not ctx then return nil end
+                for _,id in ipairs(weekly) do
+                    if logic.getQuestState(id,ctx)=="claimable" and not catalog.giverOf(id) then return id end
+                end
             end
         end
         local function addToggle(job)
@@ -1503,7 +1867,7 @@ local function setup()
             local accepted, reason
             if job.individual then accepted, reason = endpoint:InvokeServer(ready)
             else accepted, reason = endpoint:InvokeServer() end
-            if accepted == true or (job.individual and accepted) then
+            if accepted == true or ((job.individual or job.acceptTruthy) and accepted) then
                 job.lastClaim = ready
                 job.lastNotice = nil
             else
@@ -1543,7 +1907,8 @@ local function setup()
         local traitCard = Upgrades:Section({Title="Trait Reroll", Side="Left"})
         local evolveCard = Upgrades:Section({Title="Evolution", Side="Right"})
         local ascendCard = Upgrades:Section({Title="Ascension", Side="Right"})
-        local U = {trait={enabled=false,slot="1",wanted={},revision=0}, evolve={enabled=false,revision=0},
+        local statCard = Upgrades:Section({Title="Stat Reroll",Side="Left"})
+        local U = {stats={enabled=false,grade="S",wanted={strength=true,spirit=true,vitality=true},revision=0},trait={enabled=false,slot="1",wanted={},revision=0}, evolve={enabled=false,revision=0},
             ascend={enabled=false,autoFill=true,mode="Selected Champion",rarities={},revision=0},
             nextAt=0, nextUI=0, cursor=0, busy=false, pending=nil, deps={}, labels={}, watchers={}, lists={}}
         local function obs(name)
@@ -1678,6 +2043,15 @@ local function setup()
             end
             table.sort(names); return names,ids
         end
+        registerList(statCard,"stats","LobbyStatChampion","Champion")
+        statCard:Dropdown({Title="Target Grade",Values={"B","A","S","SS","SSS"},Default="S",Flag="LobbyStatGrade",Callback=function(v)
+            U.stats.grade=v; change(U.stats)
+        end})
+        statCard:Dropdown({Title="Stats to Improve",Values={{Title="Strength",Value="strength"},{Title="Spirit",Value="spirit"},{Title="Vitality",Value="vitality"}},Multi=true,Default={"strength","spirit","vitality"},Flag="LobbyStatTargets",Callback=function(v)
+            U.stats.wanted=selectedMap(v); change(U.stats)
+        end})
+        watch(statCard,"Current stats","statsCurrent"); watch(statCard,"Rerolls / Locks","statsItems"); watch(statCard,"Next cost","statsCost"); watch(statCard,"Status","statsStatus")
+        toggle(statCard,"Auto Roll Stats","LobbyAutoRollStats",U.stats)
         local traitNames,traitIDs={},{}
         do local ok,names,ids=pcall(traitList); if ok then traitNames,traitIDs=names,ids end end
         registerList(traitCard,"trait","LobbyTraitChampion","Champion")
@@ -1737,7 +2111,7 @@ local function setup()
             local c=s.champions[uid]; local current=(c.traits or {})[j.slot]
             local d=current and defs.tryGet(current)
             if report then show("traitCurrent",d and d.displayName or current or "None") end
-            if not defs.isSlotUnlocked(c,j.slot) then return nil,"Unlocks at "..defs.getSlotStarRequirement(j.slot).." stars" end
+            if not defs.isSlotUnlocked(c,j.slot) then return nil,"Unlocks at "..defs.getSlotStarRequirement(j.slot,c.id).." stars" end
             local wanted={}; local other={}
             for slot,id in pairs(c.traits or {}) do if slot~=j.slot then other[id]=true end end
             for name in pairs(j.wanted) do local id=traitIDs[name]; if id then wanted[id]=true end end
@@ -1771,7 +2145,8 @@ local function setup()
             local protected=equippedFn(s.equipped,s.champions,true)
             -- Also reserve champions selected in the other upgrade workflows.
             local traitUID=selectedUID(U.trait.label,s.champions); local evolveUID=selectedUID(U.evolve.label,s.champions)
-            local function blocked(donor) return protected(donor) or donor==traitUID or donor==evolveUID end
+            local statUID=selectedUID(U.stats.label,s.champions)
+            local function blocked(donor) return protected(donor) or donor==traitUID or donor==evolveUID or donor==statUID end
             local donors,owned=rules.autoFill(s.champions,uid,blocked,{})
             local need=cfg.getStarUpCost(c.id,c.stars); local value=0
             for _,id in ipairs(donors) do value=value+cfg.getStarWorth(c.id,s.champions[id].stars) end
@@ -1809,7 +2184,32 @@ local function setup()
             if report then show("ascendCopies",#ids.." matching champions") end
             return nil,#ids==0 and "Select owned rarities" or "No eligible ascension"
         end
-        local planners={traitPlan,evolvePlan,ascendPlan}; local kinds={"trait","evolve","ascend"}
+        local function statPlan(s,report)
+            local j=U.stats; local uid=selectedUID(j.label,s.champions)
+            local rules=dep("StatRolls"); local cfg=dep("StatRollConfig",config)
+            if report then show("statsItems",(s.items[cfg.REROLL_ITEM] or 0).." / "..(s.items[cfg.LOCK_ITEM] or 0)); show("statsCost","—") end
+            if not uid then if report then show("statsCurrent","Select champion") end; return nil,"Select champion" end
+            local c=s.champions[uid]; local rolls=c.stat_rolls
+            local rank={}; for i,g in ipairs(rules.grades()) do rank[g.id]=i end
+            local target=rank[j.grade]; local max=rank[rules.getMaxGrade(c.stars).id]
+            if not target or target>max then return nil,"Grade requires more stars" end
+            if type(rolls)~="table" then return nil,"Stat data not ready" end
+            local locks,summary,missing={}, {},0
+            for _,stat in ipairs(rules.stats()) do
+                local r=rolls[stat.id]; local grade=type(r)=="table" and r.grade
+                if not rank[grade] then return nil,"Stat data not ready" end
+                summary[#summary+1]=stat.displayName..":"..grade
+                if not j.wanted[stat.id] or rank[grade]>=target then locks[#locks+1]=stat.id else missing=missing+1 end
+            end
+            if report then show("statsCurrent",table.concat(summary," | ")) end
+            if not next(j.wanted) then return nil,"Select stats" end
+            if missing==0 then return nil,"Target grades obtained" end
+            local cost=rules.getRerollCost(#locks)
+            if report then show("statsCost",(cost[cfg.REROLL_ITEM] or 0).." reroll / "..(cost[cfg.LOCK_ITEM] or 0).." locks") end
+            for id,amount in pairs(cost) do if (s.items[id] or 0)<amount then return nil,"Not enough "..id end end
+            return {kind="stats",uid=uid,locks=locks,currency=cfg.REROLL_ITEM,tokens=s.items[cfg.REROLL_ITEM] or 0},"Ready"
+        end
+        local planners={traitPlan,evolvePlan,ascendPlan,statPlan}; local kinds={"trait","evolve","ascend","stats"}
         local function pause(kind,reason)
             local j=U[kind]; j.block=tostring(reason); notice("Upgrades",kind..": "..j.block)
         end
@@ -1818,6 +2218,13 @@ local function setup()
             if p.kind=="trait" then
                 return c and (c.traits or {})[p.slot]==p.result and (s.items[p.currency] or 0)<p.tokens
             elseif p.kind=="evolve" then return c and c.id==p.to
+            elseif p.kind=="stats" then
+                if not c or type(c.stat_rolls)~="table" or type(p.statRolls)~="table" or (s.items[p.currency] or 0)>=p.tokens then return false end
+                for _,stat in ipairs(dep("StatRolls").stats()) do
+                    local r=p.statRolls[stat.id]; local actual=c.stat_rolls[stat.id]
+                    if type(r)~="table" or type(actual)~="table" or actual.grade~=r.grade or actual.roll~=r.roll then return false end
+                end
+                return true
             else
                 if not c or (c.stars or 0)<p.stars then return false end
                 for _,uid in ipairs(p.donors) do if s.champions[uid] then return false end end
@@ -1831,15 +2238,16 @@ local function setup()
                 local ok,res=pcall(function()
                     if p.kind=="trait" then return network.RerollChampionTrait:InvokeServer(p.uid,p.slot)
                     elseif p.kind=="evolve" then return network.EvolveChampion:InvokeServer(p.uid)
+                    elseif p.kind=="stats" then return network.RerollChampionStats:InvokeServer(p.uid,p.locks)
                     else return network.FuseChampion:InvokeServer(p.uid,p.donors) end
                 end)
                 U.busy=false
                 if not session.alive then return end
-                if not ok or type(res)~="table" or res.success~=true or (p.kind=="trait" and type(res.traitId)~="string") then
+                if not ok or type(res)~="table" or res.success~=true or (p.kind=="trait" and type(res.traitId)~="string") or (p.kind=="stats" and type(res.statRolls)~="table") then
                     if job.revision==revision then pause(p.kind,ok and (type(res)=="table" and res.reason or "Request not confirmed") or res) end
                     return
                 end
-                p.result=res.traitId; p.deadline=os.clock()+10; p.revision=revision; U.pending=p
+                p.result=res.traitId; p.statRolls=res.statRolls; p.deadline=os.clock()+10; p.revision=revision; U.pending=p
                 -- A desired result is authoritative; never reroll it while replication catches up.
                 if p.kind=="trait" and p.wanted[p.result] and job.revision==revision then job.block="Desired trait obtained" end
                 if p.kind=="evolve" and job.revision==revision then job.block="Evolution complete" end
@@ -1876,12 +2284,48 @@ local function setup()
             U.nextAt=now+0.5
         end
     end
+    if priority.tower then priority.tower.buildUI() end
+    do
+        local Teams=Lobby:SubTab({Title="Teams",Icon="users"})
+        local card=Teams:Section({Title="Saved Teams",Side="Left"})
+        local slot=1; local waiting=false
+        local statusLabel=card:Label({Text="Status",Value="Select a saved team"})
+        local function setStatus(v) pcall(function() statusLabel:SetValue(tostring(v)) end) end
+        card:Dropdown({Title="Team",Values={"Team 1","Team 2","Team 3","Team 4","Team 5"},Default="Team 1",Flag="LobbySavedTeam",Callback=function(v) slot=tonumber(tostring(v):match("%d+")) or 1 end})
+        card:Button({Title="Switch Team",Callback=function()
+            if not session.alive or waiting then return end
+            if workspace:GetAttribute("GamemodeId")~="overworld" or peek(data.Status)~="ready" or priority.travelBusy then setStatus("Available in overworld when data is ready"); return end
+            local target=slot; waiting=true
+            task.spawn(function()
+                local ok,why=pcall(function()
+                    local saved=require(child(sharedModules,"SavedTeams")); local rules=require(child(sharedModules,"ChampionRules"))
+                    local c=peek(data.Fusion.Champions); local e=peek(data.Fusion.EquippedChampions)
+                    local teams=peek(data.Fusion.SavedTeams); local active=peek(data.Fusion.ActiveTeam); local cap=peek(data.Fusion.EquipSlots)
+                    if type(c)~="table" or type(e)~="table" or type(cap)~="number" then return "Team data unavailable" end
+                    local plan=saved.planSwitch(teams,active,c,cap,e,target)
+                    if not plan then return "Already active or invalid team" end
+                    local blocked=rules.teamBlock(c,plan.equipped); if blocked then return "Team rejected: "..tostring(blocked) end
+                    if not session.alive or workspace:GetAttribute("GamemodeId")~="overworld" then return "Cancelled" end
+                    network.SwitchTeam:FireServer(target)
+                    local untilAt=os.clock()+8
+                    while session.alive and os.clock()<untilAt do
+                        if peek(data.Fusion.ActiveTeam)==target then return "Team "..target.." active" end
+                        task.wait(0.25)
+                    end
+                    return "Switch not confirmed; check inventory"
+                end)
+                waiting=false; if session.alive then setStatus(ok and why or tostring(why)) end
+            end)
+        end})
+    end
     local sessionStep
     do
         local teleport = game:GetService("TeleportService")
         local gui = game:GetService("GuiService")
         local input = game:GetService("UserInputService")
-        local MAX_ATTEMPTS, TELEPORT_TIMEOUT = 3, 30
+        local MAX_ATTEMPTS, TELEPORT_TIMEOUT = 6, 45
+        local ROOT_PLACE, ROOT_UNIVERSE = 78266264678775, 10778033190
+        local RETRY_DELAYS = {5, 10, 20, 40, 60}
         local IDLE_INPUT_AT, IDLE_TEST_INTERVAL, IDLE_REPORT_WINDOW = 15 * 60, 60, 65
         local recovery = {
             reconnect = false, idle = false, lastInput = os.clock(), idleObserved = 0,
@@ -1893,14 +2337,33 @@ local function setup()
             externalTeleportUntil = 0, dispatched = false, genericFailureAt = nil,
             lastFailure = "None", lastDisconnect = "None", inputStatus = "Not tested",
             testStatus = "Not run", testAt = -math.huge, inputBusy = false,
-            lastAttemptCount = 0,
+            lastAttemptCount = 0, targetPlace = nil, exhausted = false,
         }
-        local reconnectErrors = {
-            DisconnectConnectionLost = true, DisconnectTimeout = true,
-            DisconnectTransportIoInternetError = true, DisconnectReceivePacketError = true,
-            DisconnectSendPacketError = true, NetworkTimeout = true,
+        -- Known recoverable connection/launch errors only. Do not retry policy,
+        -- security, authorization, manual leave, moderation or unknown codes.
+        local reconnectCodes = {
+            [4]="NoFreeIncomingConnections", [260]="DisconnectReceivePacketError", [261]="DisconnectReceivePacketStreamError",
+            [262]="DisconnectSendPacketError", [266]="DisconnectTimeout", [269]="DisconnectHashTimeout",
+            [274]="DisconnectDevMaintenance", [275]="DisconnectRobloxMaintenance",
+            [276]="DisconnectRejoin", [277]="DisconnectConnectionLost",
+            [278]="DisconnectIdle", [279]="DisconnectRaknetErrors", [288]="ServerShutdown", [290]="ReplicatorTimeout",
+            [296]="NetworkInternal", [297]="NetworkSend", [298]="NetworkTimeout",
+            [517]="PlacelaunchGameEnded", [518]="PlacelaunchGameFull",
+            [525]="PlacelaunchFlooded", [529]="PlacelaunchHttpError",
+            [769]="TeleportFailure", [770]="TeleportGameNotFound",
+            [771]="TeleportGameEnded", [772]="TeleportGameFull", [774]="TeleportFlooded",
+            [1025]="DisconnectTransportIoError", [1026]="DisconnectTransportIoInternetError",
+            [1028]="DisconnectTransportNgtcp2Error", [1029]="DisconnectTransportQuicError", [1030]="DisconnectTransportRnaError",
         }
-        local retryableTeleportErrors = { Failure = true, Flooded = true, GameFull = true }
+        local reconnectErrors = { DisconnectNoResponse=true }
+        for _,name in pairs(reconnectCodes) do reconnectErrors[name]=true end
+        local retryableTeleportErrors = { Failure=true, Flooded=true, GameFull=true }
+        local missingTeleportErrors = { GameNotFound=true, GameEnded=true }
+        local function reconnectTarget()
+            -- A normal join of the public entry place, not a reserved-server retry.
+            if game.GameId == ROOT_UNIVERSE or game.PlaceId == ROOT_PLACE then return ROOT_PLACE end
+            return game.PlaceId
+        end
         local autoExec={enabled=false,queued=false,status="Off",restore="Fresh session"}
         local function queueAPI()
             if type(queue_on_teleport)=="function" then return queue_on_teleport end
@@ -2023,28 +2486,33 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         end
         local function clearRecovery()
             recovery.reason, recovery.due, recovery.pending, recovery.deadline, recovery.tries = nil, nil, false, nil, 0
-            recovery.dispatched, recovery.genericFailureAt = false, nil
+            recovery.dispatched, recovery.genericFailureAt, recovery.targetPlace = false, nil, nil
             recovery.generation = recovery.generation + 1
         end
         local function request(reason, now)
-            if not session.alive or not enabled(reason) or recovery.reason then return end
+            if not session.alive or not enabled(reason) or recovery.reason or recovery.exhausted then return end
             recovery.reason, recovery.tries, recovery.due = reason, 0, now + 1
             recovery.lastAttemptCount = 0
             recovery.lastFailure = "None"
-            status(reason, "Rejoin queued")
+            recovery.targetPlace = reconnectTarget()
+            status(reason, "Rejoin queued: main game")
         end
         local function failed(message, retryable)
             if not recovery.pending then return end
             local reason = recovery.reason
             recovery.pending, recovery.deadline = false, nil
             recovery.dispatched, recovery.genericFailureAt = false, nil
+            recovery.requestToken = recovery.requestToken + 1
             recovery.lastFailure = message
+            autoExec.queued = false
             if not session.alive then return end
             if enabled(reason) and retryable and recovery.tries < MAX_ATTEMPTS then
-                recovery.due = os.clock() + math.min(2 ^ recovery.tries, 8)
-                status(reason, "Retry queued: " .. message)
+                local delay = RETRY_DELAYS[recovery.tries] or 60
+                recovery.due = os.clock() + delay
+                status(reason, "Retry in " .. delay .. "s: " .. message)
             else
-                status(reason, message)
+                recovery.exhausted = true
+                status(reason, retryable and "Retry limit reached: "..message or message)
                 clearRecovery()
             end
         end
@@ -2053,41 +2521,67 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             local ok, value = pcall(function() return gui:GetErrorCode() end)
             recovery.canRead = ok
             if not ok then
-                if not recovery.reason then recovery.reconnectStatus = "Disconnect API unavailable" end
+                if not recovery.reason and not recovery.exhausted then recovery.reconnectStatus = "Disconnect API unavailable" end
                 return
             end
             local name = enumName(value)
-            if not reconnectErrors[name] then
-                if name == "OK" or name == "None" or name == "NoError" or name == "0" then
-                    if recovery.reason and not recovery.dispatched then
-                        clearRecovery()
-                        recovery.reconnectStatus = "Disconnect cleared; retry cancelled"
-                    elseif not recovery.reason then
-                        if recovery.lastError ~= nil or recovery.reconnectStatus ~= "Disconnect cleared; retry cancelled" then
-                            recovery.reconnectStatus = "Monitoring"
-                        end
-                    end
-                    recovery.lastError = nil
-                elseif name and name ~= recovery.lastError then
-                    recovery.lastError = name
-                    recovery.lastDisconnect = name
-                    if recovery.reason and not recovery.dispatched then clearRecovery() end
-                    if not recovery.reason then recovery.reconnectStatus = "Not retried: " .. name end
+            local code = typeof(value)=="EnumItem" and value.Value or tonumber(name)
+            if typeof(value)~="EnumItem" and code and reconnectCodes[code] then name=reconnectCodes[code] end
+            local label = name and (name .. (code and " ("..code..")" or "")) or "Unknown"
+            if name == "OK" or name == "None" or name == "NoError" or name == "0" then
+                if recovery.reason and not recovery.dispatched then
+                    clearRecovery()
+                    recovery.reconnectStatus = "Disconnect cleared; retry cancelled"
+                elseif not recovery.reason and (recovery.lastError~=nil or recovery.exhausted) then
+                    recovery.reconnectStatus = "Monitoring"
                 end
+                recovery.lastError, recovery.exhausted = nil, false
                 return
             end
-            if recovery.lastError ~= name then
+            if name == "TeleportIsTeleporting" or code == 775 then
+                -- This is a transition state, not a second disconnect or a new retry budget.
+                return
+            end
+            recovery.lastDisconnect = label
+            if reconnectErrors[name] then
+                local previous = recovery.lastError
                 recovery.lastError = name
-                recovery.lastDisconnect = name
+                if recovery.pending and recovery.dispatched and name ~= previous
+                    and (name=="TeleportFailure" or name=="TeleportGameNotFound" or name=="TeleportGameEnded" or name=="TeleportGameFull" or name=="TeleportFlooded") then
+                    -- Give TeleportInitFailed a chance to supply a more precise result.
+                    recovery.genericFailureAt = recovery.genericFailureAt or os.clock()
+                end
                 request("reconnect", os.clock())
+            elseif recovery.lastError ~= name or recovery.reason then
+                recovery.lastError = name
+                clearRecovery()
+                recovery.exhausted = true
+                recovery.reconnectStatus = "Not retried: " .. label
             end
         end
         recovery.canListen = optionalConnect(function() return gui.ErrorMessageChanged end, observeDisconnect)
         recovery.canRead = pcall(function() return gui:GetErrorCode() end)
-        local failureEventOK = optionalConnect(function() return teleport.TeleportInitFailed end, function(who, result, _, placeId)
-            if not session.alive or who ~= player or not recovery.pending or not recovery.dispatched or placeId ~= game.PlaceId then return end
+        local failureEventOK = optionalConnect(function() return teleport.TeleportInitFailed end, function(who, result, message, placeId)
+            if not session.alive or who ~= player or not recovery.reason or placeId ~= recovery.targetPlace then return end
             local name = enumName(result)
-            failed("Teleport failed: " .. tostring(name), retryableTeleportErrors[name] == true)
+            if not recovery.pending or not recovery.dispatched then
+                if recovery.due and recovery.tries>0 and name=="Unauthorized" then
+                    recovery.lastFailure="Teleport failed: Unauthorized"
+                    recovery.reconnectStatus=recovery.lastFailure
+                    recovery.exhausted=true
+                    clearRecovery()
+                end
+                return
+            end
+            if name == "IsTeleporting" then
+                recovery.genericFailureAt = nil
+                return
+            end
+            local detail = "Teleport failed: " .. tostring(name)
+            if type(message)=="string" and message~="" then detail=detail.." - "..message end
+            -- A missing/ended destination may be transient; retry the ordinary entry place.
+            local retryable = retryableTeleportErrors[name] or missingTeleportErrors[name]
+            failed(detail, retryable == true)
         end)
         local teleportEventOK = optionalConnect(function() return player.OnTeleport end, function(teleportState, placeId)
             if not session.alive then return end
@@ -2098,7 +2592,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             elseif name=="Started" or name=="WaitingForServer" or name=="InProgress" or name=="RequestedFromServer" then
                 queueContinuation()
             end
-            if recovery.pending and recovery.dispatched and (placeId == nil or placeId == game.PlaceId) then
+            if recovery.pending and recovery.dispatched and (placeId == nil or placeId == recovery.targetPlace) then
                 if name == "Failed" then
                     -- The generic event can precede the detailed failure; don't consume the attempt yet.
                     recovery.genericFailureAt = recovery.genericFailureAt or os.clock()
@@ -2144,12 +2638,13 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             return string.format("%02d:%02d", math.floor(seconds / 60), seconds % 60)
         end
         settings:Toggle({ Title = "Auto Reconnect", Flag = "SystemAutoReconnect", Default = false,
-            Tooltip = "Attempts a normal rejoin after supported connection errors. Cannot run after the client stops.",
+            Tooltip = "Attempts up to six normal rejoins after recoverable connection or teleport errors. Cannot run after the client stops.",
             Callback = function(on)
                 recovery.reconnect = on == true
+                recovery.exhausted = false
                 if not recovery.reconnect then
                     recovery.reconnectStatus, recovery.lastError = "Off", nil
-                    if recovery.reason == "reconnect" and not recovery.pending then clearRecovery() end
+                    if recovery.reason == "reconnect" then clearRecovery() end
                 else
                     recovery.lastError = nil
                     recovery.reconnectStatus = recovery.canRead and "Monitoring" or "Disconnect API unavailable"
@@ -2188,6 +2683,8 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         diagnostic("disconnect","Last Disconnect")
         diagnostic("failure","Last Teleport Failure")
         diagnostic("tries","Reconnect Attempts")
+        diagnostic("retryDue","Next Reconnect")
+        diagnostic("destination","Reconnect Place")
         diagnostic("queue","Teleport Queue API")
         diagnostic("restore","Restored Session Settings")
         diagnostics:Button({Title="Test Anti AFK Input",Style="Ghost",Tooltip="Sends one modifier-key tap in this session. Does not teleport or prove an idle reset.",Callback=function()
@@ -2224,7 +2721,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 observeDisconnect()
             end
             if recovery.pending and recovery.genericFailureAt and now-recovery.genericFailureAt>=3 then
-                failed("Teleport failed; no detailed result",false)
+                failed("Teleport failed; no detailed result",true)
             end
             if recovery.pending and recovery.deadline and now >= recovery.deadline then
                 -- An ambiguous result is not proof of failure. Do not send another teleport.
@@ -2271,9 +2768,16 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                         observeDisconnect()
                         if not session.alive or generation ~= recovery.generation or token ~= recovery.requestToken then return end
                         recovery.dispatched = true
-                        local ok, err = pcall(function() teleport:Teleport(game.PlaceId, player) end)
+                        local destination = recovery.targetPlace
+                        local ok, err = pcall(function() teleport:Teleport(destination, player) end)
                         if not session.alive or token ~= recovery.requestToken or generation ~= recovery.generation then return end
-                        if not ok then failed("Rejoin unavailable: " .. tostring(err), false) end
+                        if not ok then
+                            local detail = tostring(err)
+                            local lower = string.lower(detail)
+                            local denied = lower:find("unauthor",1,true) or lower:find("permission",1,true) or lower:find("security",1,true) or lower:find("banned",1,true) or lower:find("restricted",1,true)
+                            local transient = not denied and (lower:find("timeout",1,true) or lower:find("timed out",1,true) or lower:find("network",1,true) or lower:find("flood",1,true))
+                            failed("Rejoin unavailable: " .. detail, transient and true or false)
+                        end
                     end)
                 end
             end
@@ -2300,6 +2804,8 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 show("disconnect",recovery.lastDisconnect)
                 show("failure",recovery.lastFailure)
                 show("tries",tostring(recovery.lastAttemptCount).."/"..MAX_ATTEMPTS)
+                show("retryDue",recovery.due and (tostring(math.max(0,math.ceil(recovery.due-now))).."s") or "—")
+                show("destination",recovery.targetPlace and tostring(recovery.targetPlace) or "—")
                 show("queue",queueAPI() and "Available (not an arrival test)" or "Unavailable")
                 show("restore",autoExec.restore)
             end
@@ -2642,7 +3148,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         local mode=farm.levelMode
         -- Do not filter mandatory raid combat by overworld selections; quests retain their own filter.
         if engaged or farm.activeMode=="quest" then mode="Nearest"
-        elseif farm.activeMode=="raid" and (mode=="Selected Enemies" or mode:find("Lvl",1,true)) then mode="Smart Farm" end
+        elseif (farm.activeMode=="raid" or farm.activeMode=="tower") and (mode=="Selected Enemies" or mode:find("Lvl",1,true)) then mode="Smart Farm" end
         local legacy=mode=="Lowest Lvl" or mode=="Mid Lvl" or mode=="Highest Lvl"
         local candidates,levels,bestByLevel={}, {}, {}
         local minHP, analyzed=math.huge,0
@@ -3389,6 +3895,8 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             local id=chooseQuest(catalog,ctx,quest.selected)
             local def=id and catalog.getQuest(id)
             if not def then release(); status("Quest definition missing"); return end
+            local questMeta=catalog.resolve(id); local questLine=questMeta and catalog.getLine(questMeta.line)
+            if questLine and not dep("QuestRelease").isReleased(questLine) then release(); status("Quest not released"); return end
             local stateName=logic.getQuestState(id,ctx)
             local record=(ctx.questProgress or {})[id]
             local evaluated=logic.evaluateQuest(def,ctx,record)
@@ -3455,7 +3963,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             if gamemode~="overworld" then release(); status("Waiting for overworld / match completion"); return end
             local meta=catalog.resolve(id); local line=meta and catalog.getLine(meta.line)
             if stateName=="locked" then
-                if line and line.daily then release(); status("Daily quest not active"); return end
+                if line and (line.daily or line.weekly) then release(); status(line.weekly and "Weekly quest not active" or "Daily quest not active"); return end
                 local offer=logic.getOffer(id,ctx)
                 if not offer or not offer.available then release(); status("Locked: "..tostring(offer and offer.reason or "Prerequisite required")); return end
                 local giver=offer.npcId
@@ -3485,7 +3993,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                     -- Accepted quests use the ready-dialogue hand-in route, not the pre-acceptance offer route.
                     -- Keep the NPC approach and server-side checks; send only the quest ID.
                     if npc(now,giver,character,giver,id,ctx) then request(now,id..":claim","ClaimQuest",false,id) end
-                elseif line and line.daily or not catalog.giverOf(id) then request(now,id..":claim","ClaimQuest",false,id)
+                elseif line and (line.daily or line.weekly) or not catalog.giverOf(id) then request(now,id..":claim","ClaimQuest",false,id)
                 else status("Hand-in NPC unavailable",catalog.giverOf(id)) end
                 return
             end
@@ -3595,49 +4103,77 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
     function priority.step(now,character)
         local mode=workspace:GetAttribute("GamemodeId")
         local current=player:GetAttribute(overworld.CurrentWorldAttribute)
+        priority.inRun=mode~="overworld"
         local raid=priority.raid
         if now>=(priority.nextWatch or 0) then
             priority.nextWatch=now+1
             local keys=priority.keys(); priority.show("Keys",keys==nil and "Loading" or keys)
-            for i,name in ipairs(priority.order) do priority.show(tostring(i).." Priority",name) end
             local dest=priority.map=="previous" and (priority.previous or current) or priority.map
             priority.show("Map",dest and (overworld.getAreaName(dest) or dest) or "—")
-            if mode=="raid" then priority.show("Raid",keys==0 and "No keys: return after rewards" or "Raid running") end
+            if mode=="raid" then priority.show("Raid","Raid running; check rewards at completion") end
         end
         if mode~="overworld" then
-            priority.owner=mode=="raid" and "Raids" or (mode=="stage" and "Quests" or nil)
+            local previousOwner=priority.owner
+            priority.owner=mode=="raid" and "Raids" or (mode=="stage" and "Quests" or (mode=="tower" and "Towers" or nil))
+            local gs=RS:FindFirstChild("GamemodeState")
+            local id=gs and gs:GetAttribute("ActivityId")
+            local name
+            if type(id)=="string" and mode=="tower" then name=priority.findActivity(priority.towerIds,id:match("^tower_([^/]+)/"))
+            elseif type(id)=="string" and mode=="raid" then
+                local ok,base=pcall(function() return require(child(config,"RaidRun")).parseActivityId(id) end)
+                if ok and base then name=priority.findActivity(priority.raidIds,base.id) end
+            elseif mode=="stage" then name="Quests" end
+            priority.activity=name or (previousOwner==priority.owner and priority.activity or nil)
             priority.travelBusy=false
             if raid then raid.readySent=nil; raid.selectionSent=nil; raid.deferUntil=nil end
             priority.nextAt=0
         elseif quest.travel then
             priority.travelBusy=true
-            priority.owner=quest.travel.owner=="farm" and "Regular Farm" or "Quests"
+            priority.owner=quest.travel.owner=="farm" and "Regular Farm" or "Quests"; priority.activity=priority.owner
         elseif quest.busy or (quest.pending and quest.pending.key:sub(-6)==":ready" and now<quest.pending.untilAt) then
-            priority.owner="Quests"; priority.travelBusy=false
-        elseif raid and (raid.busy or (raid.readySent and now-raid.readySent<=25)) then
+            priority.owner="Quests"; priority.activity="Quests"; priority.travelBusy=false
+        elseif priority.tower and (priority.tower.busy or (priority.tower.departAt and now-priority.tower.departAt<30)) then
+            priority.owner="Towers"; priority.travelBusy=false
+        elseif raid and (raid.busy or (raid.readySent and now-raid.readySent<=25) or (raid.selectionSent and now-raid.selectionSent<=18)) then
             priority.owner="Raids"; priority.travelBusy=false
         else
-            if now>=priority.nextAt then
-                priority.nextAt=now+1
-                local ok,available,reason=pcall(priority.raidAvailable,now)
-                priority.raidOK=ok and available==true
-                priority.show("Raid",ok and reason or tostring(available))
-            end
-            if not raid.enabled or (priority.keys() or 0)<1 then priority.raidOK=false end
             local q=quest.enabled and quest.selected~=nil and quest.runnable~=false
-            local chosen=priority.choose(priority.order,{Raids=priority.raidOK,["Regular Farm"]=farm.enabled,Quests=q})
-            if priority.owner~=chosen then
+            if now>=priority.nextAt or not priority.available then
+                priority.nextAt=now+1
+                priority.available,priority.availability=priority.scanActivities(now,q)
+            end
+            local available=priority.available
+            available.Quests=q; available["Regular Farm"]=farm.enabled
+            priority.availability.Quests=not quest.enabled and "Disabled" or (not quest.selected and "Select a quest" or (q and "Ready" or "Completed / blocked"))
+            priority.availability["Regular Farm"]=farm.enabled and "Ready" or "Disabled"
+            -- Immediate toggle/pool cancellation even before the next availability refresh.
+            for name in pairs(priority.raidIds) do if not raid.enabled or not priority.raidAllowed(name) then available[name]=false end end
+            for name in pairs(priority.towerIds) do if not priority.tower.enabled or not priority.towerAllowed(name) then available[name]=false end end
+            local activity=priority.choose(priority.order,available)
+            local chosen=priority.category(activity)
+            if priority.owner~=chosen or priority.activity~=activity then
                 if quest.active and chosen~="Quests" and quest.release then quest.release() end
                 resetFarm(); stopGoldMovement(); quest.nextPoll=0
+                if chosen=="Raids" then raid.selectionSent=nil; raid.readySent=nil; raid.nextAt=0 end
             end
-            priority.owner=chosen; priority.travelBusy=false
+            priority.owner=chosen; priority.activity=activity; priority.travelBusy=false
+            if chosen=="Raids" then priority.show("Raid",priority.availability[activity])
+            else
+                local selectedRaid=priority.findActivity(priority.raidIds,raid.base)
+                local reason=selectedRaid and priority.availability[selectedRaid]
+                priority.show("Raid",raid.enabled and (reason or "Checking raid eligibility") or "Disabled")
+            end
             if chosen=="Regular Farm" then
                 if not priority.previous then priority.remember(current) end
                 priority.travelBusy=priority.returnFarm(now,character)
                 if not priority.travelBusy then priority.remember(current) end
             elseif not priority.previous then priority.remember(current) end
         end
-        priority.show("Activity",priority.owner or "Idle")
+        priority.show("Activity",priority.activity or priority.owner or "Idle")
+        if priority.refreshQueue and (priority.queueOwner~=(priority.activity or priority.owner) or now>=(priority.queueWatchAt or 0)) then
+            priority.queueOwner=priority.activity or priority.owner; priority.queueWatchAt=now+1
+            priority.refreshQueue()
+        end
     end
     local elapsed, busy, errors, retryAt = 0, false, 0, 0
     local function update()
@@ -3655,7 +4191,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         if farm.droppedStep(now,character) then return end
         priority.step(now,character)
         local questActive = questStep(now,character)
-        if priority.travelBusy or (workspace:GetAttribute("GamemodeId")=="overworld" and priority.owner=="Raids") then return end
+        if priority.travelBusy or (workspace:GetAttribute("GamemodeId")=="overworld" and (priority.owner=="Raids" or priority.owner=="Towers")) then return end
         local gamemode = workspace:GetAttribute("GamemodeId")
         local mode = farm.mode()
         if farm.activeMode ~= mode or farm.activeGamemode ~= gamemode then
@@ -3665,11 +4201,11 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             lootGraceUntil, previouslyEngaged = 0, false
         end
         if gamemode == "raid" and farm.chestBusy then return end
-        if gamemode == "raid" and farm.raidEnabled and not mode then
+        if (gamemode == "raid" and farm.raidEnabled or gamemode=="tower" and priority.tower and priority.tower.farm) and not mode then
             -- Card selection, stage gate, or results: don't move or issue new combat orders.
             return
         end
-        if gamemode ~= "raid" and questActive and not quest.combat then return end
+        if gamemode ~= "raid" and gamemode~="tower" and questActive and not quest.combat then return end
         if not state.attack and not state.skills and not state.gold and not mode then
             lootGraceUntil, previouslyEngaged = 0, false
             return
@@ -3752,6 +4288,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         pcall(merchantStep, os.clock())
         if priority.refreshRaidTiers then pcall(priority.refreshRaidTiers, os.clock()) end
         pcall(raidStep, os.clock())
+        if priority.tower then pcall(priority.tower.step, os.clock()) end
         pcall(raidIntermissionStep, os.clock())
         pcall(raidChestStep, os.clock())
         pcall(raidFinishStep, os.clock())
