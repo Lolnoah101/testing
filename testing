@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.5.15 | Persistent automation and merchant recovery
+-- HollowMoonHub | v1.5.16 | Stability diagnostics and lifecycle guards
 -- Server combat rules remain authoritative.
-local VERSION = "1.5.15"
+local VERSION = "1.5.16"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -10,7 +10,39 @@ local player = Players.LocalPlayer
 local env = getgenv and getgenv() or shared
 local key = "HollowMoonHub_Combat_78266264678775"
 if env[key] then warn("HollowMoonHub is already running. Unload before re-running."); return end
-local session = { alive = true }
+local session = { alive = true, startedAt = os.clock(), scheduler = {}, issues = {}, errorCount = 0 }
+-- Fixed-name diagnostics only; no per-action log history or unbounded queue.
+function session.recordFailure(name, err, now)
+    if not session.alive then return end
+    now = now or os.clock()
+    local issue = session.issues[name]
+    if not issue then issue = {}; session.issues[name] = issue end
+    local message = tostring(err):sub(1, 240)
+    session.errorCount = session.errorCount + 1
+    session.lastIssue = name .. ": " .. message
+    session.lastIssueAt = now
+    if not issue.warnAt or now >= issue.warnAt then
+        issue.warnAt = now + 60
+        warn("HollowMoonHub " .. session.lastIssue)
+    end
+end
+function session.protect(name, fn, ...)
+    if not session.alive then return false, "Session unloaded" end
+    local ok, result = pcall(fn, ...)
+    if not ok then session.recordFailure(name, result) end
+    return ok, result
+end
+function session.health(now)
+    local running, cooling, long = 0, 0, {}
+    for name, job in pairs(session.scheduler) do
+        if job.running and name ~= "Session" then
+            running = running + 1
+            if job.startedAt and now - job.startedAt >= 30 then long[#long+1] = name end
+        elseif now < (job.retryAt or 0) then cooling = cooling + 1 end
+    end
+    table.sort(long)
+    return running, cooling, #long > 0 and table.concat(long, ", ") or "None observed"
+end
 local resumeKey = key .. "_Resume"
 local resumeConfig = env[resumeKey]
 env[resumeKey] = nil
@@ -26,8 +58,8 @@ local function cleanup()
     if session.releaseQuestTravel then pcall(session.releaseQuestTravel) end
     for _, signal in ipairs(sessionConnections) do pcall(function() signal:Disconnect() end) end
     table.clear(sessionConnections)
-    if connection then connection:Disconnect(); connection = nil end
-    if characterRemovingConnection then characterRemovingConnection:Disconnect(); characterRemovingConnection = nil end
+    if connection then pcall(function() connection:Disconnect() end); connection = nil end
+    if characterRemovingConnection then pcall(function() characterRemovingConnection:Disconnect() end); characterRemovingConnection = nil end
     if stopGoldMovement then pcall(stopGoldMovement) end
     if stopFarmMovement then pcall(stopFarmMovement) end
     if env[key] == session then env[key] = nil end
@@ -2844,6 +2876,11 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         diagnostic("destination","Reconnect Place")
         diagnostic("queue","Teleport Queue API")
         diagnostic("restore","Restored Session Settings")
+        diagnostic("uptime","Hub Uptime")
+        diagnostic("jobs","Scheduler Status")
+        diagnostic("longJobs","Long-running scheduler calls")
+        diagnostic("errors","Caught Errors (session)")
+        diagnostic("lastIssue","Last Caught Error")
         diagnostics:Button({Title="Test Anti AFK Input",Style="Ghost",Tooltip="Sends one modifier-key tap in this session. Does not teleport or prove an idle reset.",Callback=function()
             local now=os.clock()
             if not session.alive or recovery.inputBusy or now-recovery.testAt<5 then return end
@@ -2991,6 +3028,12 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 show("destination",recovery.targetPlace and tostring(recovery.targetPlace) or "—")
                 show("queue",queueAPI() and "Available (not an arrival test)" or "Unavailable")
                 show("restore",autoExec.restore)
+                local running,cooling,long=session.health(now)
+                show("uptime",duration(math.max(0,now-session.startedAt)))
+                show("jobs",running.." running / "..cooling.." cooling down")
+                show("longJobs",long)
+                show("errors",tostring(session.errorCount))
+                show("lastIssue",session.lastIssue and (session.lastIssue.." ("..duration(math.max(0,now-session.lastIssueAt)).." ago)") or "None observed")
             end
         end
     end
@@ -4414,7 +4457,8 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         local approaching = focusState and focusState.phase == "approaching"
         local lootBusy = false
         if state.gold then
-            local goldOK, result = pcall(goldStep, now, character, engaged or approaching)
+            local goldOK, result = session.protect("Gold collection",goldStep, now, character, engaged or approaching)
+            if not session.alive then return end
             if goldOK then lootBusy = result
             else
                 pcall(stopGoldMovement)
@@ -4427,7 +4471,8 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             farm.pack, farm.nextScan = nil, 0
         end
         if not lootBusy then
-            local farmOK, farmPack = pcall(farmStep, now, entity, character)
+            local farmOK, farmPack = session.protect("Farm controller",farmStep, now, entity, character)
+            if not session.alive then return end
             if not farmOK then pcall(resetFarm); farmPack = nil end
             if mode == "quest" and not farmPack then
                 local w=quest.labels.Status
@@ -4439,11 +4484,11 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 local root = character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart
                 local humanoid = character:FindFirstChildOfClass("Humanoid")
                 if root and humanoid and humanoid.Health > 0 then
-                    pcall(attackStep, now, entity, character, farmPack)
+                    session.protect("Combat controller",attackStep, now, entity, character, farmPack)
                 end
             end
         end
-        pcall(skillStep, now)
+        session.protect("Skill controller",skillStep, now)
     end
     characterRemovingConnection = player.CharacterRemoving:Connect(function()
         if not session.alive then return end
@@ -4466,20 +4511,22 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             pcall(function() Window:LoadAutoload() end)
         end
     end
-    session.scheduler={}
     function session.tick(name,fn,now)
+        -- A previous controller may yield. Recheck liveness and the clock before each call.
+        if not session.alive then return end
+        now=os.clock()
         local job=session.scheduler[name]
         if not job then job={}; session.scheduler[name]=job end
         if job.running or now<(job.retryAt or 0) then return end
-        job.running=true
+        job.running=true; job.startedAt=now
         local ok,err=pcall(fn,now)
-        job.running=false
-        if ok then job.errors=0; job.retryAt=0; job.lastError=nil
+        job.running=false; job.startedAt=nil
+        if not session.alive then return end
+        if ok then job.errors=0; job.retryAt=0
         else
-            job.errors=(job.errors or 0)+1
+            job.errors=math.min((job.errors or 0)+1,4)
             job.retryAt=os.clock()+math.min(2^job.errors,15)
-            local message=tostring(err)
-            if job.lastError~=message then job.lastError=message; warn("HollowMoonHub "..name..": "..message) end
+            session.recordFailure(name,err)
         end
     end
     connection = RunService.Heartbeat:Connect(function(dt)
@@ -4501,7 +4548,8 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         if not session.alive or busy then return end
         now=os.clock()
         if farm.tweenGoal and now >= retryAt then
-            local moveOK = pcall(advanceFarmTween, dt)
+            local moveOK = session.protect("Movement update",advanceFarmTween, dt)
+            if not session.alive then return end
             if not moveOK then pcall(stopFarmMovement); farm.nextScan = 0 end
         end
         elapsed += dt
@@ -4510,19 +4558,20 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         -- All priority, loot, chest and movement ownership checks remain in update().
         local interval=(farm.activeMode or state.attack or state.skills) and (1/30) or 0.1
         if elapsed < interval then
-            local wakeOK,wake=pcall(farm.fastWake)
+            local wakeOK,wake=session.protect("Target monitor",farm.fastWake)
             if not wakeOK or not wake then return end
         end
         elapsed = 0
+        if not session.alive then return end
         busy = true
         local ok, err = pcall(update)
         busy = false
         if not session.alive then return end
         if ok then errors = 0 else
             farm.droppedBusy=false
-            errors += 1
+            errors = math.min(errors + 1, 4)
             retryAt = os.clock() + math.min(2 ^ errors, 15)
-            if errors == 1 then warn("HollowMoonHub service error: " .. tostring(err)) end
+            session.recordFailure("Main controller",err)
             pcall(resetFarm)
             pcall(stopGoldMovement)
         end
