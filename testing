@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.5.14 | Summon confirmation and rate-limit recovery
+-- HollowMoonHub | v1.5.15 | Persistent automation and merchant recovery
 -- Server combat rules remain authoritative.
-local VERSION = "1.5.14"
+local VERSION = "1.5.15"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -470,11 +470,18 @@ local function setup()
                 OasisUI:Notify({ Title="Summons", Content=tostring(reason), Type="Warning", Duration=5 })
             end)
         end
-        local function stop(reason)
-            controller.enabled = false
-            controller.generation = controller.generation + 1
-            if toggle then pcall(function() toggle:Set(false, true) end) end
-            if reason then notify(reason) end
+        local function hold(reason)
+            -- An ambiguous transaction or failed settings sync needs inspection, not another spend.
+            controller.hold=reason or "Transaction requires review"
+            if controller.lastNotice~=controller.hold then
+                controller.lastNotice=controller.hold; notify(controller.hold)
+            end
+        end
+        local function defer(reason,delay)
+            controller.nextAt=os.clock()+delay
+            if controller.lastNotice~=reason then
+                controller.lastNotice=reason; if reason then notify(reason) end
+            end
         end
         local function observed(name)
             local value = data.Fusion[name]
@@ -546,6 +553,7 @@ local function setup()
         toggle=selection:Toggle({ Title="Auto Summon", Default=false, Callback=function(on)
             controller.generation=controller.generation+1
             controller.enabled=on==true
+            if controller.enabled then controller.hold=nil; controller.lastNotice=nil end
             controller.nextAt=math.max(controller.nextAt,os.clock())
         end })
         local rarityNames={ "Rare", "Epic", "Legendary", "Mythic", "Cosmic" }
@@ -622,9 +630,9 @@ local function setup()
             local synced=syncRules(now)
             if controller.ruleError then
                 local reason=controller.ruleError;controller.ruleError=nil
-                stop(reason);return
+                hold(reason);return
             end
-            if not synced or not controller.enabled or now<controller.nextAt then return end
+            if not synced or not controller.enabled or controller.hold or now<controller.nextAt then return end
             controller.busy=true
             local token=controller.generation
             local function active() return session.alive and controller.enabled and controller.generation==token end
@@ -633,10 +641,10 @@ local function setup()
                     loadPricing()
                     if not active() or next(controller.pending)~=nil then return "cancel" end
                     local plan,why=batchPlan()
-                    if not plan then return "stop",why end
+                    if not plan then return "wait",why end
                     local folder=RS:FindFirstChild("Network")
                     local endpoint=folder and folder:FindFirstChild("PullFromBanner")
-                    if not endpoint or not endpoint:IsA("RemoteFunction") then return "stop","Summon endpoint unavailable." end
+                    if not endpoint or not endpoint:IsA("RemoteFunction") then return "wait","Summon endpoint unavailable." end
                     if not active() then return "cancel" end
                     local response,detail=endpoint:InvokeServer(plan.id,plan.count,plan.booster)
                     -- Native ClientBannerService reads the result list from response.results.
@@ -645,6 +653,9 @@ local function setup()
                     if type(results)~="table" or #results==0 or response.success==false then
                         local reason=type(response)=="table" and response.reason or detail
                         if session.isRateLimit(reason) then return "throttled",reason end
+                        if response==false or (type(response)=="table" and response.success==false) then
+                            return "rejected",type(reason)=="string" and reason or "Summon rejected by server"
+                        end
                         return "stop",type(reason)=="string" and reason or "Summon result could not be confirmed; check your inventory before retrying."
                     end
                     for _, entry in ipairs(results) do
@@ -657,12 +668,15 @@ local function setup()
                 end)
                 controller.busy=false
                 if not active() then return end
-                if not ok then stop(tostring(result))
-                elseif result=="stop" then stop(reason)
+                if not ok then hold(tostring(result))
+                elseif result=="stop" then hold(reason)
+                elseif result=="wait" then defer(reason,5)
+                elseif result=="rejected" then defer(reason,30)
                 elseif result=="throttled" then
                     controller.interval=session.rateDelay(controller.interval)
-                    controller.nextAt=os.clock()+controller.interval
+                    defer(reason,controller.interval)
                 elseif result=="success" then
+                    controller.lastNotice=nil
                     controller.nextAt=os.clock()+(controller.interval or 0)
                 end
             end)
@@ -1524,7 +1538,7 @@ local function setup()
         end
         for _,shop in ipairs(shops) do
             shop.enabled,shop.selected,shop.generation,shop.cursor=false,{},0,0
-            shop.rejected,shop.notices,shop.failed={},{},false
+            shop.rejected,shop.notices,shop.uncertain={},{},{}
             local section=Merchants:Section({Title=shop.title,Side=shop.side})
             local names,valid={},{}
             for _,entry in ipairs(shop.entries) do names[#names+1]=entry[1]; valid[entry[1]]=true end
@@ -1544,8 +1558,8 @@ local function setup()
                 if enabled==shop.enabled then return end
                 shop.enabled=enabled
                 shop.generation=shop.generation+1; buyer.nextAt=0
-                shop.failed=false
-                shop.rejected,shop.notices={},{}
+                -- Preserve retry deadlines and unconfirmed transactions across toggle changes.
+                shop.notices={}
             end})
         end
         local function merchantObserved(name)
@@ -1558,6 +1572,18 @@ local function setup()
                     repairRules=require(child(sharedModules,"RepairRules"))}
             end
             return buyer.dependencies
+        end
+        local function purchaseConfirmed(p)
+            local snapshot=merchantObserved(p.upgrade and "Repaired" or "Items")
+            return type(snapshot)=="table" and ((p.upgrade and snapshot[p.id]==true)
+                or (not p.upgrade and (snapshot[p.id] or 0)>=p.before+p.qty))
+        end
+        local function holdOffer(shop,plan,message)
+            shop.uncertain[plan.name]=plan
+            if shop.notices[plan.name]~=message then
+                shop.notices[plan.name]=message
+                merchantNotice(shop,plan.name..": "..message)
+            end
         end
         local function merchantPlan(shop,now)
             local items=merchantObserved("Items")
@@ -1579,7 +1605,7 @@ local function setup()
                 shop.cursor=shop.cursor%#shop.entries+1
                 local entry=shop.entries[shop.cursor]
                 local name,id,upgrade=entry[1],entry[2],entry[3]
-                if shop.selected[name] and now >= (shop.rejected[name] or 0) then
+                if shop.selected[name] and not shop.uncertain[name] and now >= (shop.rejected[name] or 0) then
                     if upgrade then
                         if not repaired[id] then
                             local plan=dep.repairRules.planRepair(repaired,cleared,items,id)
@@ -1617,55 +1643,71 @@ local function setup()
             if buyer.pending then
                 buyer.nextAt=0
                 local p=buyer.pending
-                local snapshot=merchantObserved(p.upgrade and "Repaired" or "Items")
-                if type(snapshot)=="table" and ((p.upgrade and snapshot[p.id]==true)
-                    or (not p.upgrade and (snapshot[p.id] or 0)>=p.before+p.qty)) then
+                if purchaseConfirmed(p) then
                     buyer.pending=nil
                 elseif now>=p.deadline then
-                    p.shop.failed=true
                     buyer.pending=nil
-                    merchantNotice(p.shop,"Purchase accepted but inventory update was not confirmed. Check inventory before restarting.")
-                    return
+                    holdOffer(p.shop,p,"Inventory confirmation delayed; waiting for replication")
                 else return end
+            end
+            for _,candidate in ipairs(shops) do
+                for name,p in pairs(candidate.uncertain) do
+                    if purchaseConfirmed(p) then candidate.uncertain[name]=nil; candidate.notices[name]=nil end
+                end
             end
             local shop
             for _=1,#shops do
                 buyer.cursor=buyer.cursor%#shops+1
                 local candidate=shops[buyer.cursor]
-                if candidate.enabled and not candidate.failed and next(candidate.selected)~=nil then shop=candidate; break end
+                if candidate.enabled and now>=(candidate.retryAt or 0) and next(candidate.selected)~=nil then shop=candidate; break end
             end
             if not shop then return end
             buyer.busy=true
             local generation=shop.generation
             local function active() return session.alive and shop.enabled and shop.generation==generation end
             task.spawn(function()
+                local dispatched
                 local ok,err=pcall(function()
                     local plan=merchantPlan(shop,os.clock())
                     if not plan or not active() then return end
                     local remote=assert(network[plan.upgrade and "RepairObject" or "PurchaseMerchantOffer"],"Merchant endpoint unavailable")
                     if not active() then return end
                     local accepted,reason
+                    dispatched=plan
                     if plan.upgrade then accepted,reason=remote:InvokeServer(plan.id)
                     else accepted,reason=remote:InvokeServer(shop.id,plan.index,plan.qty) end
                     if accepted==true then
                         plan.deadline,plan.shop=os.clock()+10,shop
                         buyer.pending=plan
                         shop.notices[plan.name]=nil
-                    elseif active() then
-                        shop.rejected[plan.name]=os.clock()+30
+                        shop.retryAt=os.clock()+(shop.interval or 0)
+                    elseif accepted==false then
                         local message=tostring(reason or "Purchase rejected by server")
+                        if session.isRateLimit(reason) then
+                            shop.interval=session.rateDelay(shop.interval)
+                            shop.retryAt=os.clock()+shop.interval
+                        else
+                            shop.rejected[plan.name]=os.clock()+30
+                        end
                         if shop.notices[plan.name]~=message then
                             shop.notices[plan.name]=message
                             merchantNotice(shop,plan.name..": "..message)
                         end
+                    else
+                        holdOffer(shop,plan,"Purchase response unconfirmed; waiting for inventory")
                     end
                 end)
                 buyer.busy=false
                 buyer.nextAt=buyer.pending and 0 or os.clock()+0.25
-                if not ok then
-                    shop.failed=true
-                    if session.alive then merchantNotice(shop,tostring(err)) end
-                end
+                if not ok and session.alive then
+                    if dispatched then
+                        holdOffer(shop,dispatched,"Purchase response unavailable; waiting for inventory")
+                    else
+                        shop.retryAt=os.clock()+30
+                        local message=tostring(err)
+                        if shop.lastError~=message then shop.lastError=message; merchantNotice(shop,message) end
+                    end
+                elseif ok then shop.lastError=nil end
             end)
         end
         local Misc = Window:Tab({ Title = "Misc", Icon = "gift", Columns = 2 })
@@ -2314,14 +2356,18 @@ local function setup()
                 if not ok or type(res)~="table" or res.success~=true or (p.kind=="trait" and type(res.traitId)~="string") or (p.kind=="stats" and type(res.statRolls)~="table") then
                     if job.revision==revision then
                         local reason=ok and (type(res)=="table" and res.reason or "Request not confirmed") or res
-                        if ok and type(res)=="table" and res.success==false and session.isRateLimit(reason) then
-                            job.interval=session.rateDelay(job.interval)
-                            job.retryAt=os.clock()+job.interval
+                        if ok and type(res)=="table" and res.success==false then
+                            if session.isRateLimit(reason) then
+                                job.interval=session.rateDelay(job.interval)
+                                job.retryAt=os.clock()+job.interval
+                            else job.retryAt=os.clock()+30 end
+                            job.retryReason=tostring(reason)
                             U.nextUI=0
                         else pause(p.kind,reason) end
                     end
                     return
                 end
+                job.retryReason=nil
                 -- Preserve a learned server-friendly interval after successful rolls.
                 if p.kind=="trait" or p.kind=="stats" then
                     job.retryAt=os.clock()+math.max(1,job.interval or 0)
@@ -2346,6 +2392,7 @@ local function setup()
                     local ok,_,why=pcall(planners[i],s,true)
                     local j=U[kind]
                     local waitStatus=j.enabled and now<(j.retryAt or 0) and string.format("Cooldown: %.1fs",j.retryAt-now) or nil
+                    if waitStatus and j.retryReason then waitStatus=waitStatus.." | "..j.retryReason end
                     show(kind.."Status",j.block or waitStatus or (ok and why or "Data unavailable"))
                 end
             end
