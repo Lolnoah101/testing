@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.5.10 | Raid cooldown return fix
+-- HollowMoonHub | v1.5.13 | Responsive shared Heartbeat scheduler
 -- Server combat rules remain authoritative.
-local VERSION = "1.5.10"
+local VERSION = "1.5.13"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -525,7 +525,7 @@ local function setup()
             local requested=amount=="Max Summon" and max or tonumber(amount:match("^%d+"))
             if not requested then return nil,"Invalid summon amount." end
             local count=math.min(requested,max)
-            return { id=id, count=count, booster=boosterId }
+            return { id=id, count=count, booster=boosterId, currency=def.pullCurrency, before=items[def.pullCurrency] or 0 }
         end
         selection:Dropdown({ Title="Summon Banner", Values=labels, Default=banner, Flag="SummonBanner",
             Callback=function(value) if bannerIds[value] then banner=value end end })
@@ -600,6 +600,17 @@ local function setup()
         summonStep=function(now)
             if not session.alive or peek(data.Status)~="ready" then return end
             if controller.busy then return end
+            if controller.confirm then
+                local p=controller.confirm; local items=observed("Items")
+                if type(items)=="table" and (items[p.currency] or 0)<p.before then
+                    controller.confirm=nil; controller.nextAt=0
+                elseif now>=p.deadline then
+                    controller.confirm=nil
+                    if controller.enabled then stop("Summon spend not confirmed; check inventory before restarting.") end
+                    return
+                else return end
+            end
+            if not controller.enabled and next(controller.pending)==nil then return end
             local synced=syncRules(now)
             if controller.ruleError then
                 local reason=controller.ruleError;controller.ruleError=nil
@@ -631,10 +642,11 @@ local function setup()
                             return "stop","Unexpected summon result format; check your inventory before retrying."
                         end
                     end
+                    controller.confirm={currency=plan.currency,before=plan.before,deadline=os.clock()+8}
                     return "success"
                 end)
                 controller.busy=false
-                controller.nextAt=os.clock()+1
+                controller.nextAt=0
                 if not active() then return end
                 if not ok then stop(tostring(result)) elseif result=="stop" then stop(reason) end
             end)
@@ -803,7 +815,7 @@ local function setup()
             chestState.inRaid=true
             if not chestState.enabled then farm.chestBusy=false; return end
             if now<chestState.nextAt then return end
-            chestState.nextAt=now+0.5
+            chestState.nextAt=now+0.1
             farm.chestBusy=false
             if peek(data.Status)~="ready" then return end
             local character=player.Character
@@ -853,7 +865,7 @@ local function setup()
             -- FireServer has no acknowledgement; do not resend a successful local submission.
             attempt.sent=pcall(network.OpenChest.FireServer,network.OpenChest,nearestId)
             if attempt.sent then priority.lastChestAt=now end
-            chestState.nextAt=now+1
+            chestState.nextAt=now+0.15
         end
         -- Overworld chests use the same public tag and claimant/key rules as raid chests.
         -- This collector is independent of the raid toggle and owns movement only while collecting.
@@ -908,7 +920,7 @@ local function setup()
                 d.bossEngaged=false; d.graceUntil=now+3; d.nextAt=0
             end
             if now<d.nextAt then return farm.droppedBusy==true end
-            d.nextAt=now+0.25
+            d.nextAt=now+0.1
             if d.pending then
                 local pending=d.pending
                 -- FireServer has no reply; wait briefly for the actual chest to disappear.
@@ -1049,12 +1061,16 @@ local function setup()
         end
         function t.step(now)
             if not session.alive or now<t.nextAt or peek(data.Status)~="ready" then return end
-            t.nextAt=now+1
-            local d=towerDeps(); local mode=workspace:GetAttribute("GamemodeId")
-            local day=d.dailies.currentDay(workspace:GetServerTimeNow())
-            local claims=peek(data.Fusion.TowerClaims); local fatigue=peek(data.Fusion.TowerFatigue)
-            local equipped=peek(data.Fusion.EquippedChampions) or {}; local stats=peek(data.Fusion.Stats) or {}
-            t.show("Claims Left",d.rewards.claimsLeft(claims,day)); t.show("Tired Champions",#d.rewards.tiredOf(fatigue,equipped,day)); t.show("Best Infinite Floor",stats.HighestTowerFloor or 0)
+            t.nextAt=now+0.1
+            local mode=workspace:GetAttribute("GamemodeId")
+            if now>=(t.nextWatch or 0) then
+                t.nextWatch=now+1
+                local d=towerDeps(); local day=d.dailies.currentDay(workspace:GetServerTimeNow())
+                local claims=peek(data.Fusion.TowerClaims); local fatigue=peek(data.Fusion.TowerFatigue)
+                local equipped=peek(data.Fusion.EquippedChampions) or {}; local stats=peek(data.Fusion.Stats) or {}
+                t.show("Claims Left",d.rewards.claimsLeft(claims,day)); t.show("Tired Champions",#d.rewards.tiredOf(fatigue,equipped,day)); t.show("Best Infinite Floor",stats.HighestTowerFloor or 0)
+            end
+            if mode~="tower" and (not t.enabled or priority.owner~="Towers") and not t.result and not t.departAt then return end
             if mode=="tower" then
                 t.departAt=nil
                 local result=t.result; local claim=result and result.claim
@@ -1154,18 +1170,18 @@ local function setup()
             chestState.attempts={}; chestState.nextAt=0; farm.chestBusy=false; priority.lastChestAt=nil
         end)
         if network.Tower_Result then subscribe(network.Tower_Result,function(result)
-            if type(result)=="table" and result.runId~=nil then t.result=result end
+            if type(result)=="table" and result.runId~=nil then t.result=result; t.nextAt=0; finish.nextAt=0 end
         end) end
         subscribe(network.MatchResults_Snapshot,function(snapshot)
             if type(snapshot)~="table" or (snapshot.gamemodeId~="raid" and snapshot.gamemodeId~="stage" and snapshot.gamemodeId~="tower") or snapshot.runId==nil then return end
             if finish.runId~=snapshot.runId then clearFinish(snapshot.runId) end
-            finish.snapshot=snapshot
+            finish.snapshot=snapshot; finish.nextAt=0
             if snapshot.gamemodeId=="stage" then quest.stageResult=snapshot end
             if snapshot.status=="ongoing" then finish.completedAt=nil
             elseif not finish.completedAt then finish.completedAt=os.clock() end
         end)
         subscribe(network.MatchResults_VoteState,function(vote)
-            if type(vote)=="table" and type(vote.votes)=="table" then finish.vote=vote end
+            if type(vote)=="table" and type(vote.votes)=="table" then finish.vote=vote; finish.nextAt=0 end
         end)
         -- Only a matching, explicit server refusal permits a second vote. The native
         -- callback can also run on a local watchdog timeout, which is ambiguous.
@@ -1270,9 +1286,9 @@ local function setup()
         raidFinishStep=function(now)
             if not session.alive then return end
             local voteDue=now>=finish.nextAt
-            -- Reward input checks run on every Heartbeat; keep the raid vote cadence unchanged.
+            -- Reward input runs each Heartbeat; results events wake the completion scan.
             if not finish.autoContinue and not voteDue then return end
-            if voteDue then finish.nextAt=now+0.25 end
+            if voteDue then finish.nextAt=now+0.1 end
             local wantsVote=finish.returnToLobby or finish.retry or finish.nextTier or (raid.enabled and priority.autoReturn) or (quest.enabled and quest.stageActivity~=nil) or t.returnEnabled
             if not finish.autoContinue and not wantsVote then return end
             local button,popupActive=rewardTarget()
@@ -1380,7 +1396,7 @@ local function setup()
         end
         raidIntermissionStep=function(now)
             if not session.alive or (not progress.pick and not progress.advance) or now<progress.nextAt then return end
-            progress.nextAt=now+0.25
+            progress.nextAt=now
             if workspace:GetAttribute("GamemodeId")~="raid" then
                 clearIntermission(); progress.stateObject=nil; return
             end
@@ -1440,7 +1456,7 @@ local function setup()
             if not priority.raidAllowed(priority.activity) or not priority.raidResources(base,raid.tier) then return end
             -- Only the public overworld has the normal raid lobby flow.
             if workspace:GetAttribute("GamemodeId")~="overworld" then return end
-            raid.nextAt=now+2; raid.busy=true; local rev=raid.revision
+            raid.nextAt=now+0.1; raid.busy=true; local rev=raid.revision
             task.spawn(function()
                 local ok,err=pcall(function()
                     if not session.alive or not raid.enabled or raid.revision~=rev or farm.droppedBusy or priority.owner~="Raids" or priority.raidTarget()~=base or not priority.raidAllowed(priority.activity) or not priority.raidResources(base,raid.tier) then return end
@@ -1505,13 +1521,13 @@ local function setup()
                     end
                 end
                 shop.selected=selected
-                shop.generation=shop.generation+1
+                shop.generation=shop.generation+1; buyer.nextAt=0
             end})
             section:Toggle({Title="Auto Buy",Default=false,Flag=shop.toggleFlag,Callback=function(on)
                 local enabled=on==true
                 if enabled==shop.enabled then return end
                 shop.enabled=enabled
-                shop.generation=shop.generation+1
+                shop.generation=shop.generation+1; buyer.nextAt=0
                 shop.failed=false
                 shop.rejected,shop.notices={},{}
             end})
@@ -1581,8 +1597,9 @@ local function setup()
         end
         merchantStep=function(now)
             if not session.alive or buyer.busy or now<buyer.nextAt or peek(data.Status)~="ready" then return end
-            buyer.nextAt=now+1
+            buyer.nextAt=now+0.25
             if buyer.pending then
+                buyer.nextAt=0
                 local p=buyer.pending
                 local snapshot=merchantObserved(p.upgrade and "Repaired" or "Items")
                 if type(snapshot)=="table" and ((p.upgrade and snapshot[p.id]==true)
@@ -1628,7 +1645,7 @@ local function setup()
                     end
                 end)
                 buyer.busy=false
-                buyer.nextAt=os.clock()+1
+                buyer.nextAt=buyer.pending and 0 or os.clock()+0.25
                 if not ok then
                     shop.failed=true
                     if session.alive then merchantNotice(shop,tostring(err)) end
@@ -1877,17 +1894,18 @@ local function setup()
                 end
             end
         end
+        local activeJob, nextPoll, cursor = nil, 0, 0
         local function addToggle(job)
             job.enabled, job.generation, job.nextAt = false, 0, 0
             rewards:Toggle({ Title = job.title, Flag = job.flag, Default = false, Callback = function(on)
                 local enabled = on == true
                 if enabled == job.enabled then return end
                 job.enabled, job.generation, job.nextAt = enabled, job.generation + 1, 0
+                nextPoll=0
                 job.failed, job.lastNotice = false, nil
             end })
         end
         for _, job in ipairs(jobs) do addToggle(job) end
-        local activeJob, nextPoll, cursor = nil, 0, 0
         local function runJob(job, generation)
             if not job.eligibility then job.eligibility = job.prepare() end
             if not session.alive or not job.enabled or job.generation ~= generation then return end
@@ -1902,6 +1920,7 @@ local function setup()
             if accepted == true or ((job.individual or job.acceptTruthy) and accepted) then
                 job.lastClaim = ready
                 job.lastNotice = nil
+                job.nextAt=0
             else
                 job.nextAt = os.clock() + 30
                 local message = tostring(reason or "Reward not available")
@@ -1913,7 +1932,7 @@ local function setup()
         end
         rewardStep = function(now)
             if activeJob or now < nextPoll or peek(data.Status) ~= "ready" then return end
-            nextPoll = now + 1
+            nextPoll = now + 0.25
             for _ = 1, #jobs do
                 cursor = cursor % #jobs + 1
                 local job = jobs[cursor]
@@ -1926,7 +1945,7 @@ local function setup()
                             job.failed = true
                             warn("HollowMoonHub " .. job.title .. " stopped: " .. tostring(err))
                         end
-                        activeJob = nil
+                        activeJob = nil; nextPoll=0
                     end)
                     return
                 end
@@ -1942,7 +1961,7 @@ local function setup()
         local statCard = Upgrades:Section({Title="Stat Reroll",Side="Left"})
         local U = {stats={enabled=false,grade="S",wanted={strength=true,spirit=true,vitality=true},revision=0},trait={enabled=false,slot="1",wanted={},revision=0}, evolve={enabled=false,revision=0},
             ascend={enabled=false,autoFill=true,mode="Selected Champion",rarities={},revision=0},
-            nextAt=0, nextUI=0, cursor=0, busy=false, pending=nil, deps={}, labels={}, watchers={}, lists={}}
+            nextAt=0, nextUI=0, cursor=0, busy=false, stepping=false, pending=nil, deps={}, labels={}, watchers={}, lists={}}
         local function obs(name)
             local v=data.Fusion[name]; if v~=nil then return peek(v) end
         end
@@ -2153,7 +2172,8 @@ local function setup()
             if not eligible then return nil,"Select an eligible desired trait" end
             -- Our scheduler uses the ordinary individual reroll; no native auto-reroll feature gate.
             if tokens<defs.REROLL_COST then return nil,"Not enough trait tokens" end
-            if current and defs.confirmsReroll(current) then return nil,"Mythic+ trait kept; reroll manually to replace" end
+            -- Explicit desired-trait selection controls stopping, regardless of the current rarity.
+            -- Unselected Mythic/Cosmic traits may be replaced; server eligibility still applies.
             return {kind="trait",uid=uid,slot=j.slot,current=current,tokens=tokens,currency=defs.REROLL_CURRENCY,wanted=wanted},"Ready"
         end
         local function evolvePlan(s,report)
@@ -2264,7 +2284,7 @@ local function setup()
             end
         end
         local function launch(p,job,now)
-            local revision=job.revision; U.busy=true; U.nextAt=now+1
+            local revision=job.revision; U.busy=true; U.nextAt=0
             task.spawn(function()
                 if not session.alive or not job.enabled or job.revision~=revision then U.busy=false; return end
                 local ok,res=pcall(function()
@@ -2285,9 +2305,12 @@ local function setup()
                 if p.kind=="evolve" and job.revision==revision then job.block="Evolution complete" end
             end)
         end
-        upgradeStep=function(now)
+        local function stepUpgrades(now)
             if not session.alive or peek(data.Status)~="ready" then return end
-            if now<U.nextUI and (U.busy or now<U.nextAt or not (U.trait.enabled or U.evolve.enabled or U.ascend.enabled or U.pending)) then return end
+            local active=U.trait.enabled or U.evolve.enabled or U.ascend.enabled or U.stats.enabled
+            -- Only the inexpensive eligibility/confirmation path runs at Heartbeat speed.
+            -- Inventory-list refreshes retain the existing 1.5-second cadence.
+            if now<U.nextUI and (U.busy or (not U.pending and (not active or now<U.nextAt))) then return end
             local s=snapshot(); if not s then return end
             if now>=U.nextUI then
                 U.nextUI=now+1.5
@@ -2300,7 +2323,7 @@ local function setup()
             if U.busy then return end
             if U.pending then
                 local p=U.pending
-                if confirmed(p,s) then U.pending=nil
+                if confirmed(p,s) then U.pending=nil; U.nextAt=0
                 elseif now>=p.deadline then U.pending=nil; if U[p.kind].revision==p.revision then pause(p.kind,"Inventory update not confirmed; stopped") end
                 else return end
             end
@@ -2313,7 +2336,21 @@ local function setup()
                     elseif p then launch(p,j,now); return end
                 end
             end
-            U.nextAt=now+0.5
+            -- Back off only when there is nothing eligible to do.
+            U.nextAt=now+0.1
+        end
+        upgradeStep=function(now)
+            if U.stepping then return end
+            U.stepping=true
+            local ok,err=pcall(stepUpgrades,now)
+            U.stepping=false
+            if not ok then
+                U.nextAt=now+0.25
+                if U.lastError~=tostring(err) then
+                    U.lastError=tostring(err)
+                    warn("HollowMoonHub upgrades: "..U.lastError)
+                end
+            else U.lastError=nil end
         end
     end
     if priority.tower then priority.tower.buildUI() end
@@ -2355,9 +2392,9 @@ local function setup()
         local teleport = game:GetService("TeleportService")
         local gui = game:GetService("GuiService")
         local input = game:GetService("UserInputService")
-        local MAX_ATTEMPTS, TELEPORT_TIMEOUT = 6, 45
+        local TELEPORT_TIMEOUT, MAX_RETRY_DELAY = 45, 300
         local ROOT_PLACE, ROOT_UNIVERSE = 78266264678775, 10778033190
-        local RETRY_DELAYS = {5, 10, 20, 40, 60}
+        local RETRY_DELAYS = {5, 10, 20, 40, 60, 120, 180, 240}
         local IDLE_INPUT_AT, IDLE_TEST_INTERVAL, IDLE_REPORT_WINDOW = 15 * 60, 60, 65
         local recovery = {
             reconnect = false, idle = false, lastInput = os.clock(), idleObserved = 0,
@@ -2370,6 +2407,7 @@ local function setup()
             lastFailure = "None", lastDisconnect = "None", inputStatus = "Not tested",
             testStatus = "Not run", testAt = -math.huge, inputBusy = false,
             lastAttemptCount = 0, targetPlace = nil, exhausted = false,
+            callBusy = false, detectorState = "Not checked",
         }
         -- Known recoverable connection/launch errors only. Do not retry policy,
         -- security, authorization, manual leave, moderation or unknown codes.
@@ -2538,13 +2576,13 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             recovery.lastFailure = message
             autoExec.queued = false
             if not session.alive then return end
-            if enabled(reason) and retryable and recovery.tries < MAX_ATTEMPTS then
-                local delay = RETRY_DELAYS[recovery.tries] or 60
+            if enabled(reason) and retryable then
+                local delay = RETRY_DELAYS[recovery.tries] or MAX_RETRY_DELAY
                 recovery.due = os.clock() + delay
                 status(reason, "Retry in " .. delay .. "s: " .. message)
             else
                 recovery.exhausted = true
-                status(reason, retryable and "Retry limit reached: "..message or message)
+                status(reason, message)
                 clearRecovery()
             end
         end
@@ -2552,13 +2590,15 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             if not session.alive or not recovery.reconnect then return end
             local ok, value = pcall(function() return gui:GetErrorCode() end)
             recovery.canRead = ok
-            if not ok then
-                if not recovery.reason and not recovery.exhausted then recovery.reconnectStatus = "Disconnect API unavailable" end
-                return
+            if not ok or value == nil then
+                recovery.canRead = false
+                recovery.detectorState = "Unavailable"
+                if not recovery.exhausted then recovery.reconnectStatus = "Disconnect API unavailable; cannot confirm retry" end
+                return "unavailable"
             end
             local name = enumName(value)
             local code = typeof(value)=="EnumItem" and value.Value or tonumber(name)
-            if typeof(value)~="EnumItem" and code and reconnectCodes[code] then name=reconnectCodes[code] end
+            if code and reconnectCodes[code] then name=reconnectCodes[code] end
             local label = name and (name .. (code and " ("..code..")" or "")) or "Unknown"
             if name == "OK" or name == "None" or name == "NoError" or name == "0" then
                 if recovery.reason and not recovery.dispatched then
@@ -2568,14 +2608,17 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                     recovery.reconnectStatus = "Monitoring"
                 end
                 recovery.lastError, recovery.exhausted = nil, false
-                return
+                recovery.detectorState = "Clear"
+                return "clear"
             end
             if name == "TeleportIsTeleporting" or code == 775 then
-                -- This is a transition state, not a second disconnect or a new retry budget.
-                return
+                -- Do not issue another teleport while the engine reports one in progress.
+                recovery.detectorState = "Teleport in progress"
+                return "transition"
             end
             recovery.lastDisconnect = label
             if reconnectErrors[name] then
+                recovery.detectorState = "Recoverable error"
                 local previous = recovery.lastError
                 recovery.lastError = name
                 if recovery.pending and recovery.dispatched and name ~= previous
@@ -2584,11 +2627,16 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                     recovery.genericFailureAt = recovery.genericFailureAt or os.clock()
                 end
                 request("reconnect", os.clock())
-            elseif recovery.lastError ~= name or recovery.reason then
-                recovery.lastError = name
-                clearRecovery()
-                recovery.exhausted = true
-                recovery.reconnectStatus = "Not retried: " .. label
+                return "recoverable"
+            else
+                recovery.detectorState = "Non-retryable or unknown error"
+                if recovery.lastError ~= name or recovery.reason then
+                    recovery.lastError = name
+                    clearRecovery()
+                    recovery.exhausted = true
+                    recovery.reconnectStatus = "Not retried: " .. label
+                end
+                return "blocked"
             end
         end
         recovery.canListen = optionalConnect(function() return gui.ErrorMessageChanged end, observeDisconnect)
@@ -2670,7 +2718,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             return string.format("%02d:%02d", math.floor(seconds / 60), seconds % 60)
         end
         settings:Toggle({ Title = "Auto Reconnect", Flag = "SystemAutoReconnect", Default = false,
-            Tooltip = "Attempts up to six normal rejoins after recoverable connection or teleport errors. Cannot run after the client stops.",
+            Tooltip = "Retries confirmed recoverable connection failures with a capped five-minute backoff. Cannot run after the client stops.",
             Callback = function(on)
                 recovery.reconnect = on == true
                 recovery.exhausted = false
@@ -2708,6 +2756,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             watchers[id]={element=diagnostics:Label({Text=title,Value="Not checked"})}
         end
         diagnostic("apis","Disconnect API")
+        diagnostic("detector","Disconnect Detector")
         diagnostic("events","Teleport Events")
         diagnostic("idleEvents","Idle / Input Events")
         diagnostic("virtual","Virtual Input")
@@ -2756,8 +2805,21 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 failed("Teleport failed; no detailed result",true)
             end
             if recovery.pending and recovery.deadline and now >= recovery.deadline then
-                -- An ambiguous result is not proof of failure. Do not send another teleport.
-                failed("Teleport unconfirmed; manual rejoin needed", false)
+                local observed = observeDisconnect()
+                if recovery.pending then
+                    if recovery.callBusy or observed == "transition" then
+                        recovery.deadline = now + 15
+                        status(recovery.reason, "Waiting for active teleport")
+                    elseif observed == "recoverable" then
+                        failed("Teleport timed out; disconnect still reported", true)
+                    elseif observed == "clear" then
+                        clearRecovery()
+                        recovery.reconnectStatus = "No disconnect reported; monitoring"
+                    elseif observed == "unavailable" then
+                        recovery.deadline = now + 15
+                        status(recovery.reason, "Cannot verify teleport; waiting for disconnect API")
+                    end
+                end
             end
             local elapsed = idleSeconds(now)
             if recovery.idle and not recovery.idleFailed then
@@ -2779,11 +2841,15 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                     recovery.idleStatus = "Monitoring"
                 end
             end
-            if recovery.reason and not recovery.pending and recovery.due and now >= recovery.due then
-                -- Re-read immediately before dispatch, not only on the polling interval.
-                observeDisconnect()
+            local readyToRetry = false
+            if recovery.reason and not recovery.pending and recovery.due and now >= recovery.due and not recovery.callBusy then
+                -- Only dispatch if the disconnect remains confirmed immediately before the attempt.
+                readyToRetry = observeDisconnect() == "recoverable"
+                if not readyToRetry and recovery.due and now >= recovery.due then
+                    recovery.due = now + 5
+                end
             end
-            if recovery.reason and not recovery.pending and recovery.due and now >= recovery.due then
+            if readyToRetry and recovery.reason and not recovery.pending and recovery.due and now >= recovery.due then
                 local reason = recovery.reason
                 if not enabled(reason) then clearRecovery()
                 elseif now >= recovery.externalTeleportUntil then
@@ -2793,21 +2859,29 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                     recovery.pending, recovery.due, recovery.deadline = true, nil, now + TELEPORT_TIMEOUT
                     recovery.requestToken = recovery.requestToken + 1
                     local token, generation = recovery.requestToken, recovery.generation
-                    status(reason, "Rejoining (" .. recovery.tries .. "/" .. MAX_ATTEMPTS .. ")")
+                    status(reason, "Rejoining (attempt " .. recovery.tries .. ")")
                     task.spawn(function()
                         if not session.alive or generation ~= recovery.generation or token ~= recovery.requestToken then return end
                         if not enabled(reason) then clearRecovery(); return end
-                        observeDisconnect()
+                        local observed = observeDisconnect()
                         if not session.alive or generation ~= recovery.generation or token ~= recovery.requestToken then return end
-                        recovery.dispatched = true
+                        if observed ~= "recoverable" then
+                            recovery.pending, recovery.deadline = false, nil
+                            recovery.tries = math.max(0, recovery.tries - 1)
+                            recovery.lastAttemptCount = recovery.tries
+                            recovery.due = os.clock() + 5
+                            return
+                        end
+                        recovery.dispatched, recovery.callBusy = true, true
                         local destination = recovery.targetPlace
                         local ok, err = pcall(function() teleport:Teleport(destination, player) end)
+                        recovery.callBusy = false
                         if not session.alive or token ~= recovery.requestToken or generation ~= recovery.generation then return end
                         if not ok then
                             local detail = tostring(err)
                             local lower = string.lower(detail)
                             local denied = lower:find("unauthor",1,true) or lower:find("permission",1,true) or lower:find("security",1,true) or lower:find("banned",1,true) or lower:find("restricted",1,true)
-                            local transient = not denied and (lower:find("timeout",1,true) or lower:find("timed out",1,true) or lower:find("network",1,true) or lower:find("flood",1,true))
+                            local transient = not denied and (lower:find("timeout",1,true) or lower:find("timed out",1,true) or lower:find("network",1,true) or lower:find("flood",1,true) or lower:find("server full",1,true) or lower:find("server ended",1,true) or lower:find("teleport failed",1,true))
                             failed("Rejoin unavailable: " .. detail, transient and true or false)
                         end
                     end)
@@ -2835,7 +2909,8 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 show("test",recovery.testStatus)
                 show("disconnect",recovery.lastDisconnect)
                 show("failure",recovery.lastFailure)
-                show("tries",tostring(recovery.lastAttemptCount).."/"..MAX_ATTEMPTS)
+                show("tries",tostring(recovery.lastAttemptCount))
+                show("detector", recovery.detectorState)
                 show("retryDue",recovery.due and (tostring(math.max(0,math.ceil(recovery.due-now))).."s") or "—")
                 show("destination",recovery.targetPlace and tostring(recovery.targetPlace) or "—")
                 show("queue",queueAPI() and "Available (not an arrival test)" or "Unavailable")
@@ -3622,7 +3697,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             end
             if quest.busy or now<quest.nextAt then return end
             local args=table.pack(...); local rev=quest.revision
-            quest.busy=true; quest.nextAt=now+1
+            quest.busy=true; quest.nextAt=now
             status("Requesting "..remote)
             task.spawn(function()
                 local ok,result,reason=pcall(function()
@@ -3655,7 +3730,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                     end
                 else quest.lastRejection=nil end
                 quest.pending={key=key,claimId=claimId,untilAt=os.clock()+(accepted and 8 or 10),message=message,detail=detail}
-                quest.nextAt=os.clock()+(accepted and 1 or 5)
+                quest.nextAt=os.clock()+(accepted and 0 or 5); quest.nextPoll=0
                 status(message,detail)
             end)
         end
@@ -4132,7 +4207,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         end
         questStep=function(now,character)
             if now>=quest.nextPoll then
-                quest.nextPoll=now+(quest.enabled and 0.35 or 1.5)
+                quest.nextPoll=now+(quest.enabled and 0.1 or 1.5)
                 local ok,err=pcall(run,now,character)
                 if not ok then releaseTravelRoot(quest.travel); release(); status("Quest error",tostring(err)); quest.nextPoll=now+3 end
             end
@@ -4179,7 +4254,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         else
             local q=quest.enabled and quest.selected~=nil and quest.runnable~=false
             if now>=priority.nextAt or not priority.available then
-                priority.nextAt=now+1
+                priority.nextAt=now+0.25
                 priority.available,priority.availability=priority.scanActivities(now,q)
             end
             local available=priority.available
@@ -4315,31 +4390,49 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             pcall(function() Window:LoadAutoload() end)
         end
     end
+    session.scheduler={}
+    function session.tick(name,fn,now)
+        local job=session.scheduler[name]
+        if not job then job={}; session.scheduler[name]=job end
+        if job.running or now<(job.retryAt or 0) then return end
+        job.running=true
+        local ok,err=pcall(fn,now)
+        job.running=false
+        if ok then job.errors=0; job.retryAt=0; job.lastError=nil
+        else
+            job.errors=(job.errors or 0)+1
+            job.retryAt=os.clock()+math.min(2^job.errors,15)
+            local message=tostring(err)
+            if job.lastError~=message then job.lastError=message; warn("HollowMoonHub "..name..": "..message) end
+        end
+    end
     connection = RunService.Heartbeat:Connect(function(dt)
         if not session.alive then return end
-        pcall(sessionStep, os.clock())
-        pcall(farm.smart.show, os.clock())
-        pcall(rewardStep, os.clock())
-        pcall(merchantStep, os.clock())
-        if priority.refreshRaidTiers then pcall(priority.refreshRaidTiers, os.clock()) end
-        pcall(raidStep, os.clock())
-        if priority.tower then pcall(priority.tower.step, os.clock()) end
-        pcall(raidIntermissionStep, os.clock())
-        pcall(raidChestStep, os.clock())
-        pcall(raidFinishStep, os.clock())
-        pcall(upgradeStep, os.clock())
-        pcall(summonStep, os.clock())
-        if quest.refreshList then pcall(quest.refreshList, os.clock()) end
-        if busy then return end
-        if farm.tweenGoal and os.clock() >= retryAt then
+        local now=os.clock()
+        session.tick("Session",sessionStep,now)
+        session.tick("Farm statistics",farm.smart.show,now)
+        session.tick("Rewards",rewardStep,now)
+        session.tick("Merchants",merchantStep,now)
+        if priority.refreshRaidTiers then session.tick("Raid tiers",priority.refreshRaidTiers,now) end
+        session.tick("Raid start",raidStep,now)
+        if priority.tower then session.tick("Tower",priority.tower.step,now) end
+        session.tick("Raid intermission",raidIntermissionStep,now)
+        session.tick("Raid chests",raidChestStep,now)
+        session.tick("Raid completion",raidFinishStep,now)
+        session.tick("Upgrades",upgradeStep,now)
+        session.tick("Summons",summonStep,now)
+        if quest.refreshList then session.tick("Quest list",quest.refreshList,now) end
+        if not session.alive or busy then return end
+        now=os.clock()
+        if farm.tweenGoal and now >= retryAt then
             local moveOK = pcall(advanceFarmTween, dt)
             if not moveOK then pcall(stopFarmMovement); farm.nextScan = 0 end
         end
         elapsed += dt
-        if os.clock() < retryAt then return end
-        -- Fast wake on confirmed target exhaustion, with a 20 Hz ordinary combat tick.
+        if now < retryAt then return end
+        -- Fast wake on confirmed target exhaustion, with a 30 Hz ordinary combat tick.
         -- All priority, loot, chest and movement ownership checks remain in update().
-        local interval=(farm.activeMode or state.attack) and 0.05 or 0.1
+        local interval=(farm.activeMode or state.attack or state.skills) and (1/30) or 0.1
         if elapsed < interval then
             local wakeOK,wake=pcall(farm.fastWake)
             if not wakeOK or not wake then return end
