@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.5.16 | Stability diagnostics and lifecycle guards
+-- HollowMoonHub | v1.5.17 | Persistent merchant and controller recovery
 -- Server combat rules remain authoritative.
-local VERSION = "1.5.16"
+local VERSION = "1.5.17"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -759,7 +759,6 @@ local function setup()
             if not raid.enabled then return false,"Auto Start Raid off" end
             local resources,resourceReason=priority.raidResources(base,raid.tier)
             if not resources then return false,resourceReason end
-            if raid.failed then return false,"Raid controller error" end
             if now<(raid.deferUntil or 0) then return false,"Raid start cooldown" end
             if not raid.deps then raid.deps={lobby=require(child(services,"ClientLobbyService")),offers=require(child(services,"ClientRaidOfferService")),
                 rules=require(child(sharedModules,"PartyRules")),quests=require(child(services,"ClientQuestContext"))} end
@@ -1513,7 +1512,7 @@ local function setup()
             end
         end
         raidStep=function(now)
-            if not session.alive or not raid.enabled or raid.failed or raid.busy or farm.droppedBusy or priority.owner~="Raids" or priority.travelBusy or quest.active or now<raid.nextAt or peek(data.Status)~="ready" then return end
+            if not session.alive or not raid.enabled or raid.busy or farm.droppedBusy or priority.owner~="Raids" or priority.travelBusy or quest.active or now<raid.nextAt or peek(data.Status)~="ready" then return end
             local base=priority.raidTarget()
             if not priority.raidAllowed(priority.activity) or not priority.raidResources(base,raid.tier) then return end
             -- Only the public overworld has the normal raid lobby flow.
@@ -1541,8 +1540,10 @@ local function setup()
                 end)
                 raid.busy=false
                 if not ok and session.alive and raid.revision==rev then
-                    raid.failed=true
-                    pcall(function() OasisUI:Notify({Title="Raids",Content=tostring(err),Type="Warning",Duration=5}) end)
+                    -- Preserve the user toggle and sent markers; native state must confirm before another ready action.
+                    raid.nextAt=os.clock()+30; raid.deferUntil=raid.nextAt
+                    priority.nextAt=0
+                    session.recordFailure("Raid start",err)
                 end
             end)
         end
@@ -1564,7 +1565,7 @@ local function setup()
             { id="TowerMerchant", title="Tower Merchant", side="Right", itemsFlag="LobbyTowerMerchantItems",toggleFlag="LobbyAutoBuyTowerMerchant",
                 entries={{"Stat Reroll","stat_reroll"},{"Stat Lock","stat_lock"},{"Gold Booster","gold_booster"},{"XP Booster","xp_booster"},{"Damage Booster","damage_booster"}} },
         }
-        local buyer = { nextAt=0, cursor=0, busy=false, dependencies=nil, pending=nil }
+        local buyer = { nextAt=0, nextWatch=0, cursor=0, busy=false, dependencies=nil, pending=nil }
         local function merchantNotice(shop,message)
             pcall(function() OasisUI:Notify({Title=shop.title, Content=tostring(message), Type="Warning", Duration=5}) end)
         end
@@ -1572,6 +1573,8 @@ local function setup()
             shop.enabled,shop.selected,shop.generation,shop.cursor=false,{},0,0
             shop.rejected,shop.notices,shop.uncertain={},{},{}
             local section=Merchants:Section({Title=shop.title,Side=shop.side})
+            shop.statusLabel=section:Label({Text="Status",Value="Off"})
+            shop.resultLabel=section:Label({Text="Last response",Value="None"})
             local names,valid={},{}
             for _,entry in ipairs(shop.entries) do names[#names+1]=entry[1]; valid[entry[1]]=true end
             section:Dropdown({Title=shop.title.." Items",Values=names,Multi=true,Default={},Flag=shop.itemsFlag,Callback=function(values)
@@ -1592,6 +1595,7 @@ local function setup()
                 shop.generation=shop.generation+1; buyer.nextAt=0
                 -- Preserve retry deadlines and unconfirmed transactions across toggle changes.
                 shop.notices={}
+                buyer.nextWatch=0
             end})
         end
         local function merchantObserved(name)
@@ -1612,9 +1616,46 @@ local function setup()
         end
         local function holdOffer(shop,plan,message)
             shop.uncertain[plan.name]=plan
+            shop.lastResult=plan.name..": "..message
             if shop.notices[plan.name]~=message then
                 shop.notices[plan.name]=message
                 merchantNotice(shop,plan.name..": "..message)
+            end
+        end
+        local function merchantStatus(shop,now)
+            if not shop.enabled then return "Off" end
+            if next(shop.selected)==nil then return "On | Select items" end
+            if buyer.pending and buyer.pending.shop==shop then return "On | Confirming purchase" end
+            if buyer.activeShop==shop then return "On | Checking / buying" end
+            if now<(shop.retryAt or 0) then return string.format("On | Cooldown %.0fs",math.ceil(shop.retryAt-now)) end
+            local held,waiting,selected=0,0,0
+            local earliest
+            for name in pairs(shop.selected) do
+                selected=selected+1
+                if shop.uncertain[name] then held=held+1
+                elseif now<(shop.rejected[name] or 0) then
+                    waiting=waiting+1
+                    earliest=math.min(earliest or math.huge,shop.rejected[name]-now)
+                end
+            end
+            if held==selected then return "On | Awaiting transaction confirmation" end
+            if held+waiting==selected and earliest then return string.format("On | Retry in %.0fs (%d awaiting confirmation)",math.ceil(earliest),held) end
+            if held>0 then return "On | Monitoring "..held.." unconfirmed; other offers active" end
+            return "On | Waiting for eligible offers"
+        end
+        local function updateMerchantWatch(now)
+            if now<buyer.nextWatch then return end
+            buyer.nextWatch=now+1
+            for _,shop in ipairs(shops) do
+                local status,result=merchantStatus(shop,now),shop.lastResult or "None"
+                if status~=shop.shownStatus then
+                    local ok=pcall(function() shop.statusLabel:SetValue(status) end)
+                    if ok then shop.shownStatus=status end
+                end
+                if result~=shop.shownResult then
+                    local ok=pcall(function() shop.resultLabel:SetValue(result) end)
+                    if ok then shop.shownResult=result end
+                end
             end
         end
         local function merchantPlan(shop,now)
@@ -1670,7 +1711,9 @@ local function setup()
             end
         end
         merchantStep=function(now)
-            if not session.alive or buyer.busy or now<buyer.nextAt or peek(data.Status)~="ready" then return end
+            if not session.alive then return end
+            updateMerchantWatch(now)
+            if buyer.busy or now<buyer.nextAt or peek(data.Status)~="ready" then return end
             buyer.nextAt=now+0.25
             if buyer.pending then
                 buyer.nextAt=0
@@ -1679,7 +1722,13 @@ local function setup()
                     buyer.pending=nil
                 elseif now>=p.deadline then
                     buyer.pending=nil
-                    holdOffer(p.shop,p,"Inventory confirmation delayed; waiting for replication")
+                    if p.accepted and not p.upgrade then
+                        -- Native merchant caller treats true as definitive success. Concurrent item use
+                        -- can erase a net inventory increase; do not quarantine a confirmed purchase.
+                        p.shop.lastResult=p.name..": Purchased (server confirmed)"
+                    else
+                        holdOffer(p.shop,p,"Inventory confirmation delayed; waiting for replication")
+                    end
                 else return end
             end
             for _,candidate in ipairs(shops) do
@@ -1694,7 +1743,7 @@ local function setup()
                 if candidate.enabled and now>=(candidate.retryAt or 0) and next(candidate.selected)~=nil then shop=candidate; break end
             end
             if not shop then return end
-            buyer.busy=true
+            buyer.busy=true; buyer.activeShop=shop
             local generation=shop.generation
             local function active() return session.alive and shop.enabled and shop.generation==generation end
             task.spawn(function()
@@ -1709,12 +1758,15 @@ local function setup()
                     if plan.upgrade then accepted,reason=remote:InvokeServer(plan.id)
                     else accepted,reason=remote:InvokeServer(shop.id,plan.index,plan.qty) end
                     if accepted==true then
-                        plan.deadline,plan.shop=os.clock()+10,shop
+                        plan.accepted=true
+                        plan.deadline,plan.shop=os.clock()+(plan.upgrade and 10 or 3),shop
                         buyer.pending=plan
+                        shop.lastResult=plan.name..": Purchased (server confirmed)"
                         shop.notices[plan.name]=nil
                         shop.retryAt=os.clock()+(shop.interval or 0)
-                    elseif accepted==false then
+                    elseif accepted==false or (accepted==nil and session.isRateLimit(reason)) then
                         local message=tostring(reason or "Purchase rejected by server")
+                        shop.lastResult=plan.name..": "..message
                         if session.isRateLimit(reason) then
                             shop.interval=session.rateDelay(shop.interval)
                             shop.retryAt=os.clock()+shop.interval
@@ -1729,7 +1781,7 @@ local function setup()
                         holdOffer(shop,plan,"Purchase response unconfirmed; waiting for inventory")
                     end
                 end)
-                buyer.busy=false
+                buyer.busy=false; buyer.activeShop=nil
                 buyer.nextAt=buyer.pending and 0 or os.clock()+0.25
                 if not ok and session.alive then
                     if dispatched then
@@ -1737,7 +1789,9 @@ local function setup()
                     else
                         shop.retryAt=os.clock()+30
                         local message=tostring(err)
+                        shop.lastResult=message
                         if shop.lastError~=message then shop.lastError=message; merchantNotice(shop,message) end
+                        session.recordFailure(shop.title,err)
                     end
                 elseif ok then shop.lastError=nil end
             end)
@@ -2026,14 +2080,15 @@ local function setup()
             for _ = 1, #jobs do
                 cursor = cursor % #jobs + 1
                 local job = jobs[cursor]
-                if job.enabled and not job.failed and now >= job.nextAt then
+                if job.enabled and now >= job.nextAt then
                     activeJob, job.nextAt = job, now + 5
                     local generation = job.generation
                     task.spawn(function()
                         local ok, err = pcall(runJob, job, generation)
                         if not ok and session.alive and job.enabled and job.generation == generation then
-                            job.failed = true
-                            warn("HollowMoonHub " .. job.title .. " stopped: " .. tostring(err))
+                            -- Recheck native eligibility after a bounded cooldown; never disable the toggle.
+                            job.nextAt=os.clock()+30
+                            session.recordFailure(job.title,err)
                         end
                         activeJob = nil; nextPoll=0
                     end)
@@ -2358,10 +2413,10 @@ local function setup()
         local function confirmed(p,s)
             local c=s.champions[p.uid]
             if p.kind=="trait" then
-                return c and (c.traits or {})[p.slot]==p.result and (s.items[p.currency] or 0)<p.tokens
+                return c and (c.traits or {})[p.slot]==p.result
             elseif p.kind=="evolve" then return c and c.id==p.to
             elseif p.kind=="stats" then
-                if not c or type(c.stat_rolls)~="table" or type(p.statRolls)~="table" or (s.items[p.currency] or 0)>=p.tokens then return false end
+                if not c or type(c.stat_rolls)~="table" or type(p.statRolls)~="table" then return false end
                 for _,stat in ipairs(dep("StatRolls").stats()) do
                     local r=p.statRolls[stat.id]; local actual=c.stat_rolls[stat.id]
                     if type(r)~="table" or type(actual)~="table" or actual.grade~=r.grade or actual.roll~=r.roll then return false end
