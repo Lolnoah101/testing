@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.5.9 | Fast farm retargeting
+-- HollowMoonHub | v1.5.10 | Raid cooldown return fix
 -- Server combat rules remain authoritative.
-local VERSION = "1.5.9"
+local VERSION = "1.5.10"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -1237,6 +1237,14 @@ local function setup()
                 if quest.enabled and quest.stageActivity and snapshot.activityId==quest.stageActivity then return "lobby" end
                 return nil
             end
+            -- The native MatchVoteRow locks retry/next during continue_wait, not lobby.
+            -- A server cooldown is decisive even if the replicated allowance is stale.
+            if type(snapshot.continueReadyAt)=="number" and workspace:GetServerTimeNow()<snapshot.continueReadyAt then
+                if finish.returnToLobby or finish.retry or finish.nextTier or (raid.enabled and priority.autoReturn) then
+                    return "lobby", "Raid continuation locked"
+                end
+                return nil
+            end
             -- Recheck the live hourly allowance and priority before retry/next.
             -- Keyless small-chest raids remain eligible while wins are available.
             if finish.retry or finish.nextTier or (raid.enabled and priority.autoReturn) then
@@ -1296,9 +1304,6 @@ local function setup()
             if not snapshot or snapshot.gamemodeId~=currentMode then finishStatus("Waiting for result snapshot"); return end
             if not finish.completedAt or now-finish.completedAt<2 or snapshot.status=="ongoing" then finishStatus("Run in progress"); return end
             if snapshot.chestWaiting==true then finishStatus("Server waiting for chest"); return end
-            if type(snapshot.continueReadyAt)=="number" and workspace:GetServerTimeNow()<snapshot.continueReadyAt then
-                finishStatus("Waiting for results cooldown"); return
-            end
             if snapshot.status~="victory" and snapshot.status~="defeat" and snapshot.status~="outOfTime" then finishStatus("Unknown result status"); return end
             if vote then
                 if vote.phase and vote.phase~="idle" and vote.phase~="counting" then finishStatus("Vote phase: "..tostring(vote.phase)); return end
@@ -1317,7 +1322,7 @@ local function setup()
             end
             if (finish.refusals or 0)>=3 then finishStatus("Departure refused 3 times"); return end
             if now<(finish.nextVoteAt or 0) then finishStatus("Departure retry cooldown"); return end
-            local choice=resultChoice(snapshot)
+            local choice,choiceReason=resultChoice(snapshot)
             if not choice then
                 finishStatus(currentMode=="raid" and priority.keys()==nil and "Waiting for Raid Keys" or "No eligible completion action"); return
             end
@@ -1345,7 +1350,7 @@ local function setup()
             -- Native departure token is required for correct teleport presentation and server handshake.
             local attempt={choice=choice,runId=snapshot.runId,sent=false,at=now}
             finish.attempt=attempt
-            finishStatus("Requesting: "..choice)
+            finishStatus(choiceReason and "Returning: "..choiceReason or "Requesting: "..choice)
             local ok,accepted=pcall(finish.transition.Depart,{
                 kind="vote",destination=destination,
                 onRefused=function()
@@ -1361,7 +1366,7 @@ local function setup()
             -- Same-option votes toggle off. Never resend an ambiguous or accepted request.
             if finish.attempt==attempt then
                 if attempt.sent then
-                    finishStatus(ok and ("Vote sent: "..choice) or "Vote send unconfirmed; check results")
+                    finishStatus(ok and (choiceReason and "Return sent: cooldown" or ("Vote sent: "..choice)) or "Vote send unconfirmed; check results")
                 else
                     finish.attempt=nil; finish.nextVoteAt=now+(ok and 3 or 30)
                     finishStatus(ok and "Departure busy" or "Departure unavailable")
