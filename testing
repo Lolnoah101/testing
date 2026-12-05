@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.5.13 | Responsive shared Heartbeat scheduler
+-- HollowMoonHub | v1.5.14 | Summon confirmation and rate-limit recovery
 -- Server combat rules remain authoritative.
-local VERSION = "1.5.13"
+local VERSION = "1.5.14"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -442,6 +442,16 @@ local function setup()
     -- Native Gold Merchant: resolve the real catalog order rather than guessing offer indices.
     local merchantStep
     -- Owner-authorized game: ordinary server-backed summon requests, no hooks or identity changes.
+    -- Explicit server throttling is a temporary rejection, not an ambiguous transaction.
+    function session.isRateLimit(reason)
+        if type(reason)~="string" then return false end
+        local message=string.lower(reason)
+        return message:find("slow down",1,true)~=nil or message:find("rate limit",1,true)~=nil
+            or message:find("too many requests",1,true)~=nil or message:find("too fast",1,true)~=nil
+    end
+    function session.rateDelay(previous)
+        return math.min(30,math.max(2,(previous or 1)*2))
+    end
     local summonStep
     do
         local Summons = Window:Tab({ Title = "Summons", Icon = "sparkles", Columns = 2 })
@@ -536,7 +546,7 @@ local function setup()
         toggle=selection:Toggle({ Title="Auto Summon", Default=false, Callback=function(on)
             controller.generation=controller.generation+1
             controller.enabled=on==true
-            controller.nextAt=0
+            controller.nextAt=math.max(controller.nextAt,os.clock())
         end })
         local rarityNames={ "Rare", "Epic", "Legendary", "Mythic", "Cosmic" }
         local workflows={
@@ -602,12 +612,10 @@ local function setup()
             if controller.busy then return end
             if controller.confirm then
                 local p=controller.confirm; local items=observed("Items")
-                if type(items)=="table" and (items[p.currency] or 0)<p.before then
-                    controller.confirm=nil; controller.nextAt=0
-                elseif now>=p.deadline then
+                -- A nonempty, validated result is the authoritative successful transaction.
+                -- Concurrent farming income can hide the debit; do not require a net decrease forever.
+                if type(items)=="table" and ((items[p.currency] or 0)<p.before or now>=p.deadline) then
                     controller.confirm=nil
-                    if controller.enabled then stop("Summon spend not confirmed; check inventory before restarting.") end
-                    return
                 else return end
             end
             if not controller.enabled and next(controller.pending)==nil then return end
@@ -634,21 +642,29 @@ local function setup()
                     -- Native ClientBannerService reads the result list from response.results.
                     -- Accept the legacy flat list as well, but never treat an empty result as success.
                     local results = type(response)=="table" and (response.results or response) or nil
-                    if type(results)~="table" or #results==0 then
-                        return "stop",type(detail)=="string" and detail or "Summon result could not be confirmed; check your inventory before retrying."
+                    if type(results)~="table" or #results==0 or response.success==false then
+                        local reason=type(response)=="table" and response.reason or detail
+                        if session.isRateLimit(reason) then return "throttled",reason end
+                        return "stop",type(reason)=="string" and reason or "Summon result could not be confirmed; check your inventory before retrying."
                     end
                     for _, entry in ipairs(results) do
                         if type(entry)~="table" or type(entry.championData)~="table" then
                             return "stop","Unexpected summon result format; check your inventory before retrying."
                         end
                     end
-                    controller.confirm={currency=plan.currency,before=plan.before,deadline=os.clock()+8}
+                    controller.confirm={currency=plan.currency,before=plan.before,deadline=os.clock()+2}
                     return "success"
                 end)
                 controller.busy=false
-                controller.nextAt=0
                 if not active() then return end
-                if not ok then stop(tostring(result)) elseif result=="stop" then stop(reason) end
+                if not ok then stop(tostring(result))
+                elseif result=="stop" then stop(reason)
+                elseif result=="throttled" then
+                    controller.interval=session.rateDelay(controller.interval)
+                    controller.nextAt=os.clock()+controller.interval
+                elseif result=="success" then
+                    controller.nextAt=os.clock()+(controller.interval or 0)
+                end
             end)
         end
     end
@@ -2296,8 +2312,19 @@ local function setup()
                 U.busy=false
                 if not session.alive then return end
                 if not ok or type(res)~="table" or res.success~=true or (p.kind=="trait" and type(res.traitId)~="string") or (p.kind=="stats" and type(res.statRolls)~="table") then
-                    if job.revision==revision then pause(p.kind,ok and (type(res)=="table" and res.reason or "Request not confirmed") or res) end
+                    if job.revision==revision then
+                        local reason=ok and (type(res)=="table" and res.reason or "Request not confirmed") or res
+                        if ok and type(res)=="table" and res.success==false and session.isRateLimit(reason) then
+                            job.interval=session.rateDelay(job.interval)
+                            job.retryAt=os.clock()+job.interval
+                            U.nextUI=0
+                        else pause(p.kind,reason) end
+                    end
                     return
+                end
+                -- Preserve a learned server-friendly interval after successful rolls.
+                if p.kind=="trait" or p.kind=="stats" then
+                    job.retryAt=os.clock()+math.max(1,job.interval or 0)
                 end
                 p.result=res.traitId; p.statRolls=res.statRolls; p.deadline=os.clock()+10; p.revision=revision; U.pending=p
                 -- A desired result is authoritative; never reroll it while replication catches up.
@@ -2317,7 +2344,9 @@ local function setup()
                 pcall(updateLists,s.champions,false,s.equipped)
                 for i,kind in ipairs(kinds) do
                     local ok,_,why=pcall(planners[i],s,true)
-                    show(kind.."Status",U[kind].block or (ok and why or "Data unavailable"))
+                    local j=U[kind]
+                    local waitStatus=j.enabled and now<(j.retryAt or 0) and string.format("Cooldown: %.1fs",j.retryAt-now) or nil
+                    show(kind.."Status",j.block or waitStatus or (ok and why or "Data unavailable"))
                 end
             end
             if U.busy then return end
@@ -2330,7 +2359,7 @@ local function setup()
             if now<U.nextAt then return end
             for _=1,#kinds do
                 U.cursor=U.cursor%#kinds+1; local kind=kinds[U.cursor]; local j=U[kind]
-                if j.enabled and not j.block then
+                if j.enabled and not j.block and now>=(j.retryAt or 0) then
                     local ok,p=pcall(planners[U.cursor],s,false)
                     if not ok then pause(kind,p)
                     elseif p then launch(p,j,now); return end
