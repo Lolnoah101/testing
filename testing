@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.5.17 | Persistent merchant and controller recovery
+-- HollowMoonHub | v1.5.18 | Bulk merchant purchases and validated banner batches
 -- Server combat rules remain authoritative.
-local VERSION = "1.5.17"
+local VERSION = "1.5.18"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -484,6 +484,12 @@ local function setup()
     function session.rateDelay(previous)
         return math.min(30,math.max(2,(previous or 1)*2))
     end
+    function session.validCount(n)
+        return type(n)=="number" and n>0 and n<math.huge and n%1==0
+    end
+    function session.easeDelay(delay)
+        return (delay or 0)>2 and delay/2 or 0
+    end
     local summonStep
     do
         local Summons = Window:Tab({ Title = "Summons", Icon = "sparkles", Columns = 2 })
@@ -494,100 +500,134 @@ local function setup()
         local boosterIds = { ["Luck Booster"]="luck_booster", ["Super Luck Booster"]="super_luck_booster", ["Ultra Luck Booster"]="ultra_luck_booster" }
         local amounts = { "1x", "5x", "10x", "15x", "20x", "25x", "30x", "40x", "50x", "Max Summon" }
         local boosters = { "None", "Luck Booster", "Super Luck Booster", "Ultra Luck Booster" }
-        local banner, amount, booster = labels[1], "10x", "None"
-        local controller = { enabled=false, busy=false, generation=0, nextAt=0, pending={}, ruleError=nil }
-        local toggle
-        local function notify(reason)
-            pcall(function()
-                OasisUI:Notify({ Title="Summons", Content=tostring(reason), Type="Warning", Duration=5 })
-            end)
+        local banner, amount, booster = labels[1], "Max Summon", "None"
+        local controller = {enabled=false,busy=false,generation=0,nextAt=0,retryAt=0,pending={}}
+        local statusLabel=selection:Label({Text="Status",Value="Off"})
+        local resultLabel=selection:Label({Text="Last batch",Value="None"})
+        local function show(text)
+            if not session.alive then return end
+            if not controller.enabled then text="Off" end
+            if text~=controller.shown and pcall(statusLabel.SetValue,statusLabel,text) then controller.shown=text end
+        end
+        local function lastBatch(text)
+            if not session.alive or controller.lastBatch==text then return end
+            if pcall(resultLabel.SetValue,resultLabel,text) then controller.lastBatch=text end
+        end
+        local function warnOnce(reason)
+            if controller.lastNotice==reason or not controller.enabled or not session.alive then return end
+            controller.lastNotice=reason
+            pcall(function() OasisUI:Notify({Title="Summons",Content=tostring(reason),Type="Warning",Duration=5}) end)
         end
         local function hold(reason)
-            -- An ambiguous transaction or failed settings sync needs inspection, not another spend.
-            controller.hold=reason or "Transaction requires review"
-            if controller.lastNotice~=controller.hold then
-                controller.lastNotice=controller.hold; notify(controller.hold)
-            end
-        end
-        local function defer(reason,delay)
-            controller.nextAt=os.clock()+delay
-            if controller.lastNotice~=reason then
-                controller.lastNotice=reason; if reason then notify(reason) end
-            end
+            controller.hold=reason
+            show("On | "..reason)
+            warnOnce(reason)
         end
         local function observed(name)
-            local value = data.Fusion[name]
-            return value ~= nil and peek(value) or nil
+            local value=data.Fusion[name]
+            if value~=nil then return peek(value) end
         end
-        -- Pricing modules are optional: a failed require does not disable normal pulls.
-        local pricing = { tried=false }
-        local function optional(parent, name)
-            local object = parent:FindFirstChild(name)
-            if not object then return nil end
-            local ok, value = pcall(require, object)
-            if ok then return value end
-            return nil
+        local function itemCount(id)
+            local items=observed("Items")
+            if type(items)=="table" then return items[id] or 0 end
+            local counts=data.Fusion.ItemCounts
+            if type(counts)=="table" and counts[id]~=nil then return peek(counts[id]) end
+        end
+        local function totalSummons()
+            local stats=observed("Stats")
+            return type(stats)=="table" and tonumber(stats.TotalSummons) or nil
+        end
+        local pricing={refreshAt=0}
+        local function optional(parent,name)
+            local object=parent:FindFirstChild(name)
+            if object then
+                local ok,value=pcall(require,object)
+                if ok then return value end
+            end
         end
         local function loadPricing()
-            if pricing.tried then return end
-            pricing.tried = true
-            pricing.purchase = optional(services, "ClientPurchaseService")
-            pricing.events = optional(services, "ClientLiveEventService")
-            pricing.eventRules = optional(sharedModules, "LiveEvents")
-            pricing.banners = optional(config,"BannerConfig")
-            pricing.bannerRules = optional(sharedModules,"BannerRules")
-            pricing.repairRules = optional(sharedModules,"RepairRules")
+            local now=os.clock()
+            if now<pricing.refreshAt then return end
+            pricing.refreshAt=now+3
+            pricing.purchase=pricing.purchase or optional(services,"ClientPurchaseService")
+            pricing.events=pricing.events or optional(services,"ClientLiveEventService")
+            pricing.eventRules=pricing.eventRules or optional(sharedModules,"LiveEvents")
+            pricing.banners=pricing.banners or optional(config,"BannerConfig")
+            pricing.bannerRules=pricing.bannerRules or optional(sharedModules,"BannerRules")
+            pricing.repairRules=pricing.repairRules or optional(sharedModules,"RepairRules")
+            pricing.storage=pricing.storage or optional(config,"ChampionStorageConfig")
+            pricing.client=pricing.client or optional(services,"ClientBannerService")
         end
         local function batchPlan()
-            local items, champions = observed("Items"), observed("Champions")
-            local capacity = observed("ChampionStorageCapacity")
-            if type(items) ~= "table" or type(champions) ~= "table" or type(capacity) ~= "number" then
-                return nil, "Player inventory is not ready."
-            end
-            local room = capacity
-            for _ in pairs(champions) do room = room - 1 end
-            if room < 1 then return nil, "Champion storage is full." end
-            local id = bannerIds[banner]
-            local boosterId = boosterIds[booster]
-            if boosterId and (items[boosterId] or 0) < 1 then return nil, "Selected booster is unavailable." end
+            local id,boost=bannerIds[banner],boosterIds[booster]
             local def=pricing.banners and pricing.banners[id]
             local rules=pricing.bannerRules
-            if not def or not rules or not pricing.repairRules then return nil,"Summon rules unavailable." end
-            if not rules.isUnlocked(id,{unlocked=observed("UnlockedBanners"),cleared=observed("ClearedBosses"),tutorialStep=observed("TutorialStep")}) then
-                return nil,"Selected banner is locked."
+            if not def or not rules or not pricing.repairRules then
+                return nil,"Waiting for summon rules"
             end
+            if pricing.client and pricing.client.IsPulling and pricing.client.IsPulling() then
+                return nil,"Waiting for manual summon"
+            end
+            local champions=observed("Champions")
+            local capacity=observed("ChampionStorageCapacity")
+            -- The optional roster snapshot is not a prerequisite for planning a valid pull.
+            -- Honor known full storage; unknown or partial capacity is handled by the server.
+            if type(champions)=="table" and session.validCount(capacity) and pricing.storage
+                and not pricing.storage.canSummon(champions,capacity) then
+                return nil,"Champion storage full"
+            end
+            if not rules.isUnlocked(id,{unlocked=observed("UnlockedBanners"),cleared=observed("ClearedBosses"),tutorialStep=observed("TutorialStep")}) then
+                return nil,"Selected banner locked"
+            end
+            local boostBefore=boost and itemCount(boost)
+            if boost and (type(boostBefore)~="number" or boostBefore<1) then return nil,"Waiting for "..booster end
             local multiplier,vip=1,false
             if pricing.events and pricing.eventRules then
-                local ok,value=pcall(function() return pricing.eventRules.multiplier(peek(pricing.events.Running),"banner_pull_cost",id) end)
-                if ok and type(value)=="number" and value>0 then multiplier=value end
+                local active=peek(pricing.events.Running)
+                if type(active)=="table" then
+                    local factor=pricing.eventRules.multiplier(active,"banner_pull_cost",id)
+                    if type(factor)=="number" and factor>0 and factor<math.huge then multiplier=factor end
+                end
             end
-            if pricing.purchase then
-                local ok,value=pcall(function() return (peek(pricing.purchase.OwnedPasses) or {}).VIP==true end)
-                vip=ok and value==true
-            end
+            if pricing.purchase then vip=(peek(pricing.purchase.OwnedPasses) or {}).VIP==true end
             local extra=pricing.repairRules.extraPulls(observed("Repaired"),observed("ExtraPulls"))
             local limit=rules.maxPulls(def,extra)
-            local cost=math.max(1,rules.pullCost(def,vip,multiplier))
-            local affordable=math.floor((items[def.pullCurrency] or 0)/cost)
-            local max=math.min(affordable,limit,room)
-            if max<1 then return nil,"Not enough gems or storage for a summon." end
-            local requested=amount=="Max Summon" and max or tonumber(amount:match("^%d+"))
-            if not requested then return nil,"Invalid summon amount." end
-            local count=math.min(requested,max)
-            return { id=id, count=count, booster=boosterId, currency=def.pullCurrency, before=items[def.pullCurrency] or 0 }
+            local price=rules.pullCost(def,vip,multiplier)
+            local balance=itemCount(def.pullCurrency)
+            if not session.validCount(limit) or not session.validCount(price) or type(balance)~="number"
+                or balance~=balance or balance<0 or balance>=math.huge then return nil,"Waiting for valid prices" end
+            local affordable=rules.affordablePulls(def,balance,vip,extra,multiplier)
+            -- Use the native maximum and reduce only for actual affordability.
+            -- A batch larger than the currently free slots is allowed by the native
+            -- confirmation flow; the server determines the actual results.
+            local requested=amount=="Max Summon" and limit or tonumber(amount:match("^%d+"))
+            if not session.validCount(requested) then return nil,"Select a summon amount" end
+            local count=math.min(requested,limit,affordable)
+            if count<1 then return nil,"Not enough gems" end
+            if not session.validCount(count) or count*price>balance
+                or not rules.isPullCount(def,count,extra) then return nil,"Invalid summon quantity" end
+            return {id=id,count=count,booster=boost,boostBefore=boostBefore,currency=def.pullCurrency,
+                before=balance,price=price,total=price*count,rolls=totalSummons(),banner=banner}
         end
-        selection:Dropdown({ Title="Summon Banner", Values=labels, Default=banner, Flag="SummonBanner",
-            Callback=function(value) if bannerIds[value] then banner=value end end })
-        selection:Dropdown({ Title="Summon Amount", Values=amounts, Default=amount, Flag="SummonAmount",
-            Callback=function(value) if table.find(amounts,value) then amount=value end end })
-        selection:Dropdown({ Title="Luck Booster", Values=boosters, Default=booster, Flag="SummonBoosterPlan",
-            Callback=function(value) if table.find(boosters,value) then booster=value end end })
-        toggle=selection:Toggle({ Title="Auto Summon", Default=false, Callback=function(on)
-            controller.generation=controller.generation+1
+        local function changed()
+            controller.generation+=1
+            controller.nextAt=0
+            if controller.enabled and not controller.hold then show("On | Checking batch") end
+        end
+        selection:Dropdown({Title="Summon Banner",Values=labels,Default=banner,Flag="SummonBanner",
+            Callback=function(v) if bannerIds[v] and banner~=v then banner=v; changed() end end})
+        selection:Dropdown({Title="Summon Amount",Values=amounts,Default=amount,Flag="SummonAmount",
+            Tooltip="Max uses the largest currently affordable, unlocked batch. The server validates the purchase.",
+            Callback=function(v) if table.find(amounts,v) and amount~=v then amount=v; changed() end end})
+        selection:Dropdown({Title="Luck Booster",Values=boosters,Default=booster,Flag="SummonBoosterPlan",
+            Callback=function(v) if table.find(boosters,v) and booster~=v then booster=v; changed() end end})
+        selection:Toggle({Title="Auto Summon",Default=false,Flag="SummonAutoSummon",Callback=function(on)
+            if controller.enabled==(on==true) then return end
             controller.enabled=on==true
-            if controller.enabled then controller.hold=nil; controller.lastNotice=nil end
-            controller.nextAt=math.max(controller.nextAt,os.clock())
-        end })
+            if not controller.uncertain then controller.hold=nil end; controller.lastNotice=nil
+            changed()
+            show("On | Checking batch")
+        end})
         local rarityNames={ "Rare", "Epic", "Legendary", "Mythic", "Cosmic" }
         local workflows={
             {name="Auto Dismantle",key="Dismantle",modes={"None","Non-Shiny","All"},count=4,disabled="All",map={None="All",["Non-Shiny"]="Shinies",All="None"}},
@@ -647,69 +687,131 @@ local function setup()
             end
             return next(controller.pending)==nil
         end
-        summonStep=function(now)
-            if not session.alive or peek(data.Status)~="ready" then return end
-            if controller.busy then return end
-            if controller.confirm then
-                local p=controller.confirm; local items=observed("Items")
-                -- A nonempty, validated result is the authoritative successful transaction.
-                -- Concurrent farming income can hide the debit; do not require a net decrease forever.
-                if type(items)=="table" and ((items[p.currency] or 0)<p.before or now>=p.deadline) then
-                    controller.confirm=nil
-                else return end
+        local function batchResult(plan,response,detail)
+            local record=type(response)=="table" and response or nil
+            local reason=(record and (record.reason or record.message)) or detail
+            if type(response)=="string" then reason=response end
+            if type(reason)~="string" then reason=nil end
+            if session.isRateLimit(reason) then return "throttled",reason end
+            if response==false or response==nil or type(response)=="string" or (record and record.success==false) then
+                return "rejected",reason or "Server declined summon"
             end
+            local results=record and record.results
+            -- The game's reveal handler reads response.results, not a raw list.
+            if type(results)~="table" or #results==0 or #results>plan.count then
+                return "uncertain",reason or "Unexpected summon response"
+            end
+            for _,entry in ipairs(results) do
+                if type(entry)~="table" or type(entry.championData)~="table" or entry.championData.id==nil then
+                    return "uncertain","Incomplete summon response"
+                end
+            end
+            plan.received=#results
+            return "success"
+        end
+        local function batchSettled(p,now)
+            local balance=itemCount(p.currency)
+            local rolls=totalSummons()
+            local count=p.received or p.count
+            local counted=p.rolls~=nil and rolls~=nil and rolls>=p.rolls+count
+            local boostBalance=p.booster and itemCount(p.booster)
+            local boostUsed=not p.booster or (type(boostBalance)=="number" and boostBalance<p.boostBefore)
+            local spent=type(balance)=="number" and balance<=p.before-p.price*count
+            -- A positive native result is definitive. Replication is only a short pacing hint.
+            return (counted and now>=p.settleAt) or (spent and boostUsed) or now>=p.deadline
+        end
+        local function resolveUncertain(now)
+            local p=controller.uncertain
+            if not p then return true end
+            local rolls=totalSummons()
+            if p.rolls~=nil and rolls~=nil and rolls>=p.rolls+p.count then
+                controller.uncertain=nil;controller.hold=nil
+                lastBatch("Summon count confirmed after delay")
+                controller.nextAt=now+0.5
+                return true
+            end
+            show("On | Awaiting uncertain summon response")
+            return false
+        end
+        summonStep=function(now)
+            if not session.alive or controller.busy then return end
             if not controller.enabled and next(controller.pending)==nil then return end
+            if peek(data.Status)~="ready" then show("On | Waiting for player data"); return end
             local synced=syncRules(now)
             if controller.ruleError then
-                local reason=controller.ruleError;controller.ruleError=nil
-                hold(reason);return
+                local reason=controller.ruleError; controller.ruleError=nil
+                hold(reason); return
             end
-            if not synced or not controller.enabled or controller.hold or now<controller.nextAt then return end
+            if not resolveUncertain(now) then return end
+            if not controller.enabled or controller.hold then return end
+            if not synced then show("On | Syncing champion settings"); return end
+            if controller.confirm then
+                local p=controller.confirm
+                if now<(p.checkAt or 0) then return end
+                p.checkAt=now+0.1
+                if not batchSettled(p,now) then return end
+                controller.confirm=nil
+            end
+            if now<controller.retryAt then
+                if now>=(controller.watchAt or 0) then
+                    controller.watchAt=now+0.5
+                    show(("On | Retry in %ds"):format(math.ceil(controller.retryAt-now)))
+                end
+                return
+            end
+            if now<controller.nextAt then return end
             controller.busy=true
             local token=controller.generation
             local function active() return session.alive and controller.enabled and controller.generation==token end
             task.spawn(function()
+                local sent
                 local ok,result,reason=pcall(function()
                     loadPricing()
-                    if not active() or next(controller.pending)~=nil then return "cancel" end
+                    if not active() or next(controller.pending)~=nil or peek(data.Status)~="ready" then return "cancel" end
                     local plan,why=batchPlan()
                     if not plan then return "wait",why end
-                    local folder=RS:FindFirstChild("Network")
-                    local endpoint=folder and folder:FindFirstChild("PullFromBanner")
-                    if not endpoint or not endpoint:IsA("RemoteFunction") then return "wait","Summon endpoint unavailable." end
-                    if not active() then return "cancel" end
+                    local endpoint=network.PullFromBanner
+                    if not endpoint or not endpoint:IsA("RemoteFunction") then return "wait","Summon endpoint unavailable" end
+                    show(("On | Opening %dx for %d gems"):format(plan.count,plan.total))
+                    if not active() or next(controller.pending)~=nil then return "cancel" end
+                    sent=plan
                     local response,detail=endpoint:InvokeServer(plan.id,plan.count,plan.booster)
-                    -- Native ClientBannerService reads the result list from response.results.
-                    -- Accept the legacy flat list as well, but never treat an empty result as success.
-                    local results = type(response)=="table" and (response.results or response) or nil
-                    if type(results)~="table" or #results==0 or response.success==false then
-                        local reason=type(response)=="table" and response.reason or detail
-                        if session.isRateLimit(reason) then return "throttled",reason end
-                        if response==false or (type(response)=="table" and response.success==false) then
-                            return "rejected",type(reason)=="string" and reason or "Summon rejected by server"
-                        end
-                        return "stop",type(reason)=="string" and reason or "Summon result could not be confirmed; check your inventory before retrying."
-                    end
-                    for _, entry in ipairs(results) do
-                        if type(entry)~="table" or type(entry.championData)~="table" then
-                            return "stop","Unexpected summon result format; check your inventory before retrying."
-                        end
-                    end
-                    controller.confirm={currency=plan.currency,before=plan.before,deadline=os.clock()+2}
-                    return "success"
+                    return batchResult(plan,response,detail)
                 end)
                 controller.busy=false
-                if not active() then return end
-                if not ok then hold(tostring(result))
-                elseif result=="stop" then hold(reason)
-                elseif result=="wait" then defer(reason,5)
-                elseif result=="rejected" then defer(reason,30)
-                elseif result=="throttled" then
-                    controller.interval=session.rateDelay(controller.interval)
-                    defer(reason,controller.interval)
+                if not session.alive then return end
+                local finished=os.clock()
+                -- A response still belongs to its original purchase if settings changed in flight.
+                if not ok then
+                    session.recordFailure("Summons",result)
+                    if sent then
+                        controller.uncertain=sent
+                        hold("Summon response lost; awaiting confirmation")
+                    elseif active() then
+                        controller.nextAt=finished+3
+                        show("On | Retrying summon checks")
+                    end
                 elseif result=="success" then
+                    sent.settleAt=finished+0.35; sent.deadline=finished+3
+                    controller.confirm=sent
                     controller.lastNotice=nil
-                    controller.nextAt=os.clock()+(controller.interval or 0)
+                    controller.interval=session.easeDelay(controller.interval)
+                    controller.nextAt=finished+math.max(0.25,controller.interval)
+                    lastBatch(("%d/%dx | %s | Server confirmed"):format(sent.received,sent.count,sent.banner))
+                    show("On | Batch confirmed")
+                elseif result=="uncertain" then
+                    controller.uncertain=sent
+                    lastBatch(reason); hold(reason)
+                elseif result=="wait" and active() then
+                    controller.nextAt=finished+0.5
+                    show("On | "..reason)
+                elseif result=="rejected" or result=="throttled" then
+                    controller.interval=session.rateDelay(controller.interval)
+                    local delay=result=="throttled" and controller.interval or math.max(5,controller.interval)
+                    controller.retryAt=finished+delay
+                    lastBatch(("%dx | %s"):format(sent.count,reason))
+                    show(("On | Retry in %ds"):format(delay))
+                    warnOnce(reason)
                 end
             end)
         end
@@ -1565,13 +1667,15 @@ local function setup()
             { id="TowerMerchant", title="Tower Merchant", side="Right", itemsFlag="LobbyTowerMerchantItems",toggleFlag="LobbyAutoBuyTowerMerchant",
                 entries={{"Stat Reroll","stat_reroll"},{"Stat Lock","stat_lock"},{"Gold Booster","gold_booster"},{"XP Booster","xp_booster"},{"Damage Booster","damage_booster"}} },
         }
-        local buyer = { nextAt=0, nextWatch=0, cursor=0, busy=false, dependencies=nil, pending=nil }
+        local buyer={nextAt=0,nextWatch=0,cursor=0,offers={untilAt=0},repairs={untilAt=0}}
         local function merchantNotice(shop,message)
-            pcall(function() OasisUI:Notify({Title=shop.title, Content=tostring(message), Type="Warning", Duration=5}) end)
+            if not session.alive or not shop.enabled then return end
+            pcall(function() OasisUI:Notify({Title=shop.title,Content=tostring(message),Type="Warning",Duration=5}) end)
         end
         for _,shop in ipairs(shops) do
             shop.enabled,shop.selected,shop.generation,shop.cursor=false,{},0,0
-            shop.rejected,shop.notices,shop.uncertain={},{},{}
+            shop.rejected,shop.notices,shop.uncertain,shop.served={},{},{},{}
+            shop.weekly,shop.completedUpgrades,shop.rejectDelay={},{},{}
             local section=Merchants:Section({Title=shop.title,Side=shop.side})
             shop.statusLabel=section:Label({Text="Status",Value="Off"})
             shop.resultLabel=section:Label({Text="Last response",Value="None"})
@@ -1586,17 +1690,18 @@ local function setup()
                     end
                 end
                 shop.selected=selected
-                shop.generation=shop.generation+1; buyer.nextAt=0
+                table.clear(shop.served)
+                shop.generation+=1; shop.waiting=nil; buyer.nextAt=0; buyer.nextWatch=0
             end})
-            section:Toggle({Title="Auto Buy",Default=false,Flag=shop.toggleFlag,Callback=function(on)
-                local enabled=on==true
-                if enabled==shop.enabled then return end
-                shop.enabled=enabled
-                shop.generation=shop.generation+1; buyer.nextAt=0
-                -- Preserve retry deadlines and unconfirmed transactions across toggle changes.
-                shop.notices={}
-                buyer.nextWatch=0
-            end})
+            section:Toggle({Title="Auto Buy",Default=false,Flag=shop.toggleFlag,
+                Tooltip="Buys whole packs in bulk. Selected offers share the available balance. Upgrades are bought once.",
+                Callback=function(on)
+                    if shop.enabled==(on==true) then return end
+                    shop.enabled=on==true
+                    shop.generation+=1; shop.waiting=nil; buyer.nextAt=0; buyer.nextWatch=0
+                    -- Keep pending purchases and cooldowns intact across manual toggles.
+                    table.clear(shop.notices)
+                end})
         end
         local function merchantObserved(name)
             local value=data.Fusion[name]
@@ -1605,195 +1710,304 @@ local function setup()
         local function merchantDependencies()
             if not buyer.dependencies then
                 buyer.dependencies={catalog=require(child(config,"MerchantCatalog")),repairs=require(child(config,"Repairs")),
-                    repairRules=require(child(sharedModules,"RepairRules"))}
+                    repairRules=require(child(sharedModules,"RepairRules")),release=require(child(sharedModules,"MerchantRelease")),
+                    context=require(child(services,"ClientQuestContext")),quests=require(child(config,"Quests"))}
             end
             return buyer.dependencies
         end
-        local function purchaseConfirmed(p)
-            local snapshot=merchantObserved(p.upgrade and "Repaired" or "Items")
-            return type(snapshot)=="table" and ((p.upgrade and snapshot[p.id]==true)
-                or (not p.upgrade and (snapshot[p.id] or 0)>=p.before+p.qty))
+        local function purchaseConfirmed(p,now)
+            local items=merchantObserved("Items")
+            if type(items)~="table" then return false end
+            local received
+            if p.upgrade then
+                local repaired=merchantObserved("Repaired")
+                received=type(repaired)=="table" and repaired[p.id]==true
+                if not received then return false end
+            elseif p.weekKey then
+                local weekly=merchantObserved("MerchantWeeklyBuys")
+                if type(weekly)~="table" then return false end
+                local dep=buyer.dependencies
+                local week=dep.quests.dailyWeekOf(workspace:GetServerTimeNow())
+                if week~=p.week then return true end
+                local left=dep.catalog.weeklyLeft(p.offer,weekly[p.weekKey],week)
+                received=left~=nil and left<=p.left-p.qty
+                if not received then return false end
+            else
+                received=(items[p.id] or 0)>=p.before+p.qty
+            end
+            local paid=(items[p.currency] or 0)<=p.balance-p.total
+            -- Income can mask a debit and consumption can mask an item gain. A lost
+            -- response needs actual receipt evidence, never just an unrelated debit.
+            if p.accepted and paid then return true end
+            return received and (paid or now>=p.settleAt)
         end
         local function holdOffer(shop,plan,message)
             shop.uncertain[plan.name]=plan
-            shop.lastResult=plan.name..": "..message
+            shop.lastResult=plan.label.." | "..message
             if shop.notices[plan.name]~=message then
                 shop.notices[plan.name]=message
-                merchantNotice(shop,plan.name..": "..message)
+                merchantNotice(shop,shop.lastResult)
+            end
+        end
+        local function settleShop(shop,now)
+            local p=shop.pending
+            if p then
+                if purchaseConfirmed(p,now) then
+                    shop.pending=nil
+                elseif now>=p.deadline then
+                    shop.pending=nil
+                    -- A true native response is final, even if another activity masks the item delta.
+                    shop.lastResult=p.label.." | Server confirmed"
+                end
+            end
+            for name,plan in pairs(shop.uncertain) do
+                if purchaseConfirmed(plan,now) then
+                    shop.uncertain[name]=nil; shop.notices[name]=nil
+                    shop.lastResult=plan.label.." | Inventory confirmed"
+                end
             end
         end
         local function merchantStatus(shop,now)
             if not shop.enabled then return "Off" end
-            if next(shop.selected)==nil then return "On | Select items" end
-            if buyer.pending and buyer.pending.shop==shop then return "On | Confirming purchase" end
-            if buyer.activeShop==shop then return "On | Checking / buying" end
-            if now<(shop.retryAt or 0) then return string.format("On | Cooldown %.0fs",math.ceil(shop.retryAt-now)) end
+            if not next(shop.selected) then return "On | Select items" end
+            if shop.busy then
+                if now-shop.busy>=15 then return "On | Waiting for server response" end
+                return shop.sending and "On | Buying "..shop.sending or "On | Checking offers"
+            end
+            if shop.pending then return "On | Confirming "..shop.pending.label end
+            if now<(shop.retryAt or 0) then return ("On | Cooldown %ds"):format(math.ceil(shop.retryAt-now)) end
             local held,waiting,selected=0,0,0
             local earliest
             for name in pairs(shop.selected) do
-                selected=selected+1
-                if shop.uncertain[name] then held=held+1
+                selected+=1
+                if shop.uncertain[name] then held+=1
                 elseif now<(shop.rejected[name] or 0) then
-                    waiting=waiting+1
+                    waiting+=1
                     earliest=math.min(earliest or math.huge,shop.rejected[name]-now)
                 end
             end
             if held==selected then return "On | Awaiting transaction confirmation" end
-            if held+waiting==selected and earliest then return string.format("On | Retry in %.0fs (%d awaiting confirmation)",math.ceil(earliest),held) end
-            if held>0 then return "On | Monitoring "..held.." unconfirmed; other offers active" end
-            return "On | Waiting for eligible offers"
+            if held+waiting==selected and earliest then return ("On | Retry in %ds"):format(math.ceil(earliest)) end
+            if held>0 then return ("On | %d unconfirmed, other offers active"):format(held) end
+            if shop.gate and now<shop.gate.untilAt then return ("On | Cooldown %ds"):format(math.ceil(shop.gate.untilAt-now)) end
+            return "On | "..(shop.waiting or "Checking bulk offers")
         end
         local function updateMerchantWatch(now)
             if now<buyer.nextWatch then return end
-            buyer.nextWatch=now+1
+            buyer.nextWatch=now+0.5
             for _,shop in ipairs(shops) do
                 local status,result=merchantStatus(shop,now),shop.lastResult or "None"
-                if status~=shop.shownStatus then
-                    local ok=pcall(function() shop.statusLabel:SetValue(status) end)
-                    if ok then shop.shownStatus=status end
-                end
-                if result~=shop.shownResult then
-                    local ok=pcall(function() shop.resultLabel:SetValue(result) end)
-                    if ok then shop.shownResult=result end
-                end
+                if status~=shop.shownStatus and pcall(shop.statusLabel.SetValue,shop.statusLabel,status) then shop.shownStatus=status end
+                if result~=shop.shownResult and pcall(shop.resultLabel.SetValue,shop.resultLabel,result) then shop.shownResult=result end
             end
         end
-        local function merchantPlan(shop,now)
-            local items=merchantObserved("Items")
-            local cleared=merchantObserved("ClearedBosses")
-            local repaired=merchantObserved("Repaired")
-            if type(items)~="table" or type(cleared)~="table" or type(repaired)~="table" then return nil end
-            local dep=merchantDependencies()
+        local function offerPlan(dep,shop,native,entry,cleared,balance,serverNow)
             local catalog=dep.catalog
-            local native=assert(catalog.get(shop.id),"Merchant catalog unavailable: "..shop.id)
-            dep.release=dep.release or require(child(sharedModules,"MerchantRelease"))
-            dep.context=dep.context or require(child(services,"ClientQuestContext"))
-            if not dep.release.sellsTo(shop.id,peek(dep.context)) then return nil end
+            for index,offer in ipairs(native.offers) do
+                if offer.itemId~=entry[2] then continue end
+                if not catalog.isOfferUnlocked(offer,cleared) then return nil,"Offer locked" end
+                local pack=catalog.getPackSize(offer)
+                if not session.validCount(pack) then return nil,"Invalid pack size" end
+                local price=catalog.getTotalPrice(offer,pack)
+                if not session.validCount(price) then return nil,"Invalid pack price" end
+                local left,week,weekKey
+                if offer.weeklyLimit~=nil then
+                    local weekly=merchantObserved("MerchantWeeklyBuys")
+                    if type(weekly)~="table" then return nil,"Waiting for weekly purchases" end
+                    week=dep.quests.dailyWeekOf(serverNow)
+                    weekKey=catalog.weeklyKey(shop.id,entry[2])
+                    left=catalog.weeklyLeft(offer,weekly[weekKey],week)
+                    local acknowledged=shop.weekly[weekKey]
+                    if acknowledged and acknowledged.week==week then left=math.min(left,acknowledged.left) end
+                    if not session.validCount(left) or left<pack then return nil,"Weekly limit reached" end
+                end
+                -- The quantity popup clamps even an unaffordable offer to one pack.
+                -- Its result is item units, not the number of packs.
+                if balance<price then return nil,"Insufficient currency" end
+                local qty=catalog.getMaxAffordableQuantity(offer,balance,left)
+                local limit=catalog.getMaxPurchaseQuantity(offer)
+                if not session.validCount(qty) or not session.validCount(limit) or qty>limit or qty%pack~=0
+                    or (left and qty>left) or not catalog.isPurchaseQuantityValid(offer,qty) then
+                    return nil,"Invalid pack quantity"
+                end
+                local total=catalog.getTotalPrice(offer,qty)
+                if not session.validCount(total) or total>balance or total~=price*(qty/pack) then
+                    return nil,"Price or balance changed"
+                end
+                return {index=index,offer=offer,price=price,pack=pack,qty=qty,total=total,
+                    left=left,week=week,weekKey=weekKey}
+            end
+            return nil,"Offer unavailable"
+        end
+        -- Collapse the old round-robin pack order into one quantity per selected
+        -- offer. Recompute after every purchase using current funds and weekly limits.
+        local function shareBudget(plans,balance)
+            local first=plans[1]
+            if #plans==1 or first.upgrade then return first.qty end
+            local total=0
+            for _,p in ipairs(plans) do total+=p.total end
+            if total<=balance then return first.qty end
+            local rounds=0
+            while rounds*first.pack<first.qty and balance>=first.price do
+                for _,p in ipairs(plans) do
+                    if rounds*p.pack<p.qty and balance>=p.price then balance-=p.price end
+                end
+                rounds+=1
+            end
+            return rounds*first.pack
+        end
+        local function merchantPlan(shop,now,dep)
+            local items,cleared,repaired=merchantObserved("Items"),merchantObserved("ClearedBosses"),merchantObserved("Repaired")
+            if type(items)~="table" then return nil,"Waiting for currency data" end
+            local catalog=dep.catalog
+            local native=catalog.get(shop.id)
+            if not native or not dep.release.sellsTo(shop.id,peek(dep.context)) then return nil,"Merchant unavailable" end
             local serverNow=workspace:GetServerTimeNow()
             local liveClose=native.liveClosesAtKey and workspace:GetAttribute(native.liveClosesAtKey)
             if type(liveClose)=="number" then
-                if serverNow>=liveClose then return nil end
-            elseif not catalog.isOpen(native,serverNow) then return nil end
-            for _=1,#shop.entries do
-                shop.cursor=shop.cursor%#shop.entries+1
-                local entry=shop.entries[shop.cursor]
+                if serverNow>=liveClose then return nil,"Merchant closed" end
+            elseif not catalog.isOpen(native,serverNow) then return nil,"Merchant closed" end
+            local balance=items[native.currencyId] or 0
+            if type(balance)~="number" or balance~=balance or balance<0 or balance>=math.huge then return nil,"Waiting for balance" end
+            local available=balance
+            for _,p in pairs(shop.uncertain) do
+                if balance>p.balance-p.total then available=math.max(0,available-p.total) end
+            end
+            local plans,served,why={},{},nil
+            shop.gate=nil
+            for offset=1,#shop.entries do
+                local slot=(shop.cursor+offset-1)%#shop.entries+1
+                local entry=shop.entries[slot]
                 local name,id,upgrade=entry[1],entry[2],entry[3]
-                if shop.selected[name] and not shop.uncertain[name] and now >= (shop.rejected[name] or 0) then
-                    if upgrade then
-                        if not repaired[id] then
-                            local plan=dep.repairRules.planRepair(repaired,cleared,items,id)
-                            if plan and dep.repairs.currencyOf(plan)==native.currencyId then
-                                return {name=name,id=id,upgrade=true}
-                            end
-                        end
+                if not shop.selected[name] or shop.uncertain[name] or now<(shop.rejected[name] or 0) then continue end
+                local gate=upgrade and buyer.repairs or buyer.offers
+                if now<gate.untilAt then shop.gate=gate; continue end
+                local p,reason
+                if upgrade then
+                    if shop.completedUpgrades[id] or (type(repaired)=="table" and repaired[id]) then reason="Upgrade already owned"
+                    elseif type(repaired)~="table" then reason="Waiting for upgrade data"
                     else
-                        for index,offer in ipairs(native.offers) do
-                            if offer.itemId==id then
-                                local qty=catalog.getPackSize(offer)
-                                local allowed=true
-                                if offer.weeklyLimit then
-                                    local weekly=merchantObserved("MerchantWeeklyBuys")
-                                    if type(weekly)~="table" then allowed=false else
-                                        dep.quests=dep.quests or require(child(config,"Quests"))
-                                        local left=catalog.weeklyLeft(offer,weekly[catalog.weeklyKey(shop.id,id)],dep.quests.dailyWeekOf(serverNow))
-                                        allowed=left~=nil and left>=qty
-                                    end
-                                end
-                                if allowed and catalog.isOfferUnlocked(offer,cleared) and catalog.isPurchaseQuantityValid(offer,qty)
-                                    and (items[native.currencyId] or 0)>=catalog.getTotalPrice(offer,qty) then
-                                    return {name=name,id=id,index=index,qty=qty,before=items[id] or 0}
-                                end
-                                break
-                            end
-                        end
+                        local repair,blocked=dep.repairRules.planRepair(repaired,cleared,items,id)
+                        if repair and dep.repairs.currencyOf(repair)==native.currencyId and session.validCount(repair.price)
+                            and repair.price<=available and repair.place and repair.place.merchantId==shop.id then
+                            p={upgrade=true,price=repair.price,pack=1,qty=1,total=repair.price}
+                        else reason=blocked or "Upgrade unavailable here" end
                     end
+                else
+                    p,reason=offerPlan(dep,shop,native,entry,cleared,available,serverNow)
                 end
+                if not p then why=why or reason; continue end
+                p.name,p.id,p.slot,p.gate=name,id,slot,gate
+                local list=shop.served[name] and served or plans
+                list[#list+1]=p
+            end
+            if #plans==0 then table.clear(shop.served); plans=served end
+            local plan=plans[1]
+            if not plan then return nil,why or "Waiting for eligible offers" end
+            plan.qty=shareBudget(plans,available)
+            if not plan.upgrade then
+                if not session.validCount(plan.qty) or plan.qty%plan.pack~=0 or (plan.left and plan.qty>plan.left)
+                    or not catalog.isPurchaseQuantityValid(plan.offer,plan.qty) then return nil,"Quantity changed" end
+                plan.total=catalog.getTotalPrice(plan.offer,plan.qty)
+                if not session.validCount(plan.total) or plan.total>available or plan.total~=plan.price*(plan.qty/plan.pack) then
+                    return nil,"Balance changed"
+                end
+            end
+            plan.before,plan.balance,plan.currency=items[plan.id] or 0,balance,native.currencyId
+            plan.label=plan.upgrade and plan.name or ("%dx %s"):format(plan.qty,plan.name)
+            shop.gate=plan.gate
+            return plan
+        end
+        local function sendOrder(shop,plan)
+            local accepted,reason
+            if plan.upgrade then accepted,reason=network.RepairObject:InvokeServer(plan.id)
+            else accepted,reason=network.PurchaseMerchantOffer:InvokeServer(shop.id,plan.index,plan.qty) end
+            if not session.alive then return end
+            local now=os.clock()
+            local gate=plan.gate
+            plan.settleAt=now+0.5
+            if accepted==true then
+                plan.accepted=true
+                plan.deadline=now+(plan.upgrade and 10 or 4)
+                shop.pending=plan
+                shop.served[plan.name]=true
+                shop.notices[plan.name]=nil
+                shop.rejectDelay[plan.name]=nil; shop.rejected[plan.name]=nil
+                if plan.upgrade then shop.completedUpgrades[plan.id]=true end
+                if plan.weekKey then shop.weekly[plan.weekKey]={week=plan.week,left=plan.left-plan.qty} end
+                gate.interval=session.easeDelay(gate.interval)
+                gate.untilAt=now+gate.interval
+                shop.lastResult=("%s | Purchased for %s %s"):format(plan.label,tostring(plan.total),plan.currency:gsub("_"," "))
+            elseif accepted==false or accepted==nil or type(accepted)=="string" or (type(accepted)=="table" and accepted.success==false)
+                or session.isRateLimit(reason) or session.isRateLimit(accepted) then
+                local message=tostring(reason or (type(accepted)=="string" and accepted) or (type(accepted)=="table" and (accepted.reason or accepted.message)) or "Server declined purchase")
+                shop.lastResult=plan.label.." | "..message
+                if session.isRateLimit(message) then
+                    gate.interval=session.rateDelay(gate.interval)
+                    gate.untilAt=now+gate.interval
+                else
+                    local delay=math.max(5,session.rateDelay(shop.rejectDelay[plan.name]))
+                    shop.rejectDelay[plan.name]=delay
+                    shop.rejected[plan.name]=now+delay
+                end
+                if shop.notices[plan.name]~=message then
+                    shop.notices[plan.name]=message
+                    merchantNotice(shop,shop.lastResult)
+                end
+            else
+                holdOffer(shop,plan,"Response unclear, checking inventory")
             end
         end
         merchantStep=function(now)
             if not session.alive then return end
             updateMerchantWatch(now)
-            if buyer.busy or now<buyer.nextAt or peek(data.Status)~="ready" then return end
+            if now<buyer.nextAt or peek(data.Status)~="ready" then return end
             buyer.nextAt=now+0.25
-            if buyer.pending then
-                buyer.nextAt=0
-                local p=buyer.pending
-                if purchaseConfirmed(p) then
-                    buyer.pending=nil
-                elseif now>=p.deadline then
-                    buyer.pending=nil
-                    if p.accepted and not p.upgrade then
-                        -- Native merchant caller treats true as definitive success. Concurrent item use
-                        -- can erase a net inventory increase; do not quarantine a confirmed purchase.
-                        p.shop.lastResult=p.name..": Purchased (server confirmed)"
-                    else
-                        holdOffer(p.shop,p,"Inventory confirmation delayed; waiting for replication")
-                    end
-                else return end
-            end
-            for _,candidate in ipairs(shops) do
-                for name,p in pairs(candidate.uncertain) do
-                    if purchaseConfirmed(p) then candidate.uncertain[name]=nil; candidate.notices[name]=nil end
-                end
-            end
+            -- Never overlap outstanding merchant transactions.
+            if buyer.activeShop then return end
             local shop
             for _=1,#shops do
                 buyer.cursor=buyer.cursor%#shops+1
                 local candidate=shops[buyer.cursor]
-                if candidate.enabled and now>=(candidate.retryAt or 0) and next(candidate.selected)~=nil then shop=candidate; break end
+                if candidate.busy or not candidate.enabled or next(candidate.selected)==nil then continue end
+                settleShop(candidate,now)
+                if not candidate.pending and now>=(candidate.retryAt or 0) then shop=candidate; break end
             end
             if not shop then return end
-            buyer.busy=true; buyer.activeShop=shop
+            shop.busy=now; buyer.activeShop=shop
             local generation=shop.generation
-            local function active() return session.alive and shop.enabled and shop.generation==generation end
+            local function active() return session.alive and shop.enabled and shop.generation==generation and peek(data.Status)=="ready" end
             task.spawn(function()
                 local dispatched
                 local ok,err=pcall(function()
-                    local plan=merchantPlan(shop,os.clock())
-                    if not plan or not active() then return end
-                    local remote=assert(network[plan.upgrade and "RepairObject" or "PurchaseMerchantOffer"],"Merchant endpoint unavailable")
                     if not active() then return end
-                    local accepted,reason
+                    local dep=merchantDependencies()
+                    if not active() then return end
+                    local plan,reason=merchantPlan(shop,os.clock(),dep)
+                    shop.waiting=reason
+                    if not plan or not active() then return end
+                    local remote=network[plan.upgrade and "RepairObject" or "PurchaseMerchantOffer"]
+                    assert(remote and remote:IsA("RemoteFunction"),"Merchant endpoint unavailable")
+                    shop.cursor=plan.slot; shop.sending=plan.label
+                    plan.settleAt=os.clock()+0.5
                     dispatched=plan
-                    if plan.upgrade then accepted,reason=remote:InvokeServer(plan.id)
-                    else accepted,reason=remote:InvokeServer(shop.id,plan.index,plan.qty) end
-                    if accepted==true then
-                        plan.accepted=true
-                        plan.deadline,plan.shop=os.clock()+(plan.upgrade and 10 or 3),shop
-                        buyer.pending=plan
-                        shop.lastResult=plan.name..": Purchased (server confirmed)"
-                        shop.notices[plan.name]=nil
-                        shop.retryAt=os.clock()+(shop.interval or 0)
-                    elseif accepted==false or (accepted==nil and session.isRateLimit(reason)) then
-                        local message=tostring(reason or "Purchase rejected by server")
-                        shop.lastResult=plan.name..": "..message
-                        if session.isRateLimit(reason) then
-                            shop.interval=session.rateDelay(shop.interval)
-                            shop.retryAt=os.clock()+shop.interval
-                        else
-                            shop.rejected[plan.name]=os.clock()+30
-                        end
-                        if shop.notices[plan.name]~=message then
-                            shop.notices[plan.name]=message
-                            merchantNotice(shop,plan.name..": "..message)
-                        end
-                    else
-                        holdOffer(shop,plan,"Purchase response unconfirmed; waiting for inventory")
-                    end
+                    sendOrder(shop,plan)
                 end)
-                buyer.busy=false; buyer.activeShop=nil
-                buyer.nextAt=buyer.pending and 0 or os.clock()+0.25
-                if not ok and session.alive then
+                shop.busy=nil; shop.sending=nil
+                if buyer.activeShop==shop then buyer.activeShop=nil end
+                if not session.alive then return end
+                if dispatched then buyer.nextAt=math.max(buyer.nextAt,os.clock()+0.25) end
+                if not ok then
                     if dispatched then
-                        holdOffer(shop,dispatched,"Purchase response unavailable; waiting for inventory")
+                        holdOffer(shop,dispatched,"Response lost, checking inventory")
                     else
-                        shop.retryAt=os.clock()+30
-                        local message=tostring(err)
-                        shop.lastResult=message
-                        if shop.lastError~=message then shop.lastError=message; merchantNotice(shop,message) end
-                        session.recordFailure(shop.title,err)
+                        shop.retryAt=os.clock()+5
+                        shop.lastResult=tostring(err)
+                        if shop.lastError~=shop.lastResult then merchantNotice(shop,shop.lastResult) end
+                        shop.lastError=shop.lastResult
                     end
-                elseif ok then shop.lastError=nil end
+                    session.recordFailure(shop.title,err)
+                else shop.lastError=nil end
             end)
         end
         local Misc = Window:Tab({ Title = "Misc", Icon = "gift", Columns = 2 })
