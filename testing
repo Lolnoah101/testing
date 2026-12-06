@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.5.19 | One-second summon decline retry
+-- HollowMoonHub | v1.5.21 | Raid Ant Egg targeting
 -- Server combat rules remain authoritative.
-local VERSION = "1.5.19"
+local VERSION = "1.5.21"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -42,6 +42,20 @@ function session.health(now)
     end
     table.sort(long)
     return running, cooling, #long > 0 and table.concat(long, ", ") or "None observed"
+end
+-- Normalize old scalar configs and new OasisUI array/map selections.
+function session.selection(value)
+    local out,seen={},{}
+    local function add(v)
+        if type(v)=="string" and v~="" and not seen[v] then seen[v]=true; out[#out+1]=v end
+    end
+    if type(value)=="table" then
+        for _,v in ipairs(value) do add(v) end
+        local keys={}
+        for k,v in pairs(value) do if type(k)=="string" and v==true then keys[#keys+1]=k end end
+        table.sort(keys); for _,k in ipairs(keys) do add(k) end
+    else add(value) end
+    return out,seen
 end
 local resumeKey = key .. "_Resume"
 local resumeConfig = env[resumeKey]
@@ -155,17 +169,23 @@ local function setup()
         return nil
     end
     local definitionCache = {}
-    local function isCombatEnemy(enemy)
+    local function isCombatEnemy(enemy, includeRaidObjectives)
         local id = world:get(enemy, components.Character)
         if type(id) ~= "string" then return false end
         local cached = definitionCache[id]
         if cached == nil then
             local ok, def = pcall(characterDefs.get, id)
             if not ok or type(def) ~= "table" then return false end
-            cached = def.enemyRank ~= nil and def.object ~= true
+            -- Raid eggs are authored enemy packs with the Brood hatch-on-death passive.
+            -- Keep other objects excluded, including overworld quest objects.
+            if def.enemyRank ~= nil then
+                if def.object ~= true then cached = "enemy"
+                elseif id == "ant_egg" or id == "ant_egg_awakened" then cached = "raidObjective"
+                else cached = false end
+            else cached = false end
             definitionCache[id] = cached
         end
-        return cached
+        return cached == "enemy" or (includeRaidObjectives == true and cached == "raidObjective")
     end
     -- Group farming: select one eligible pack and keep its approach stable.
     local farm = { enabled = false, raidEnabled = false, method = "Tween", position = "Behind", distance = 5,
@@ -242,11 +262,11 @@ local function setup()
     -- Lobby is the only source of raid and tower selections.
     function priority.raidAllowed(name)
         local id=priority.raidIds[name]
-        return id~=nil and priority.raid~=nil and priority.raid.base==id
+        return id~=nil and priority.raid~=nil and priority.raid.selected[id]==true
     end
     function priority.towerAllowed(name)
         local id=priority.towerIds[name]
-        return id~=nil and priority.tower~=nil and priority.tower.id==id
+        return id~=nil and priority.tower~=nil and priority.tower.selected[id]==true
     end
     function priority.legacyOrder(order)
         local out={}
@@ -500,7 +520,7 @@ local function setup()
         local boosterIds = { ["Luck Booster"]="luck_booster", ["Super Luck Booster"]="super_luck_booster", ["Ultra Luck Booster"]="ultra_luck_booster" }
         local amounts = { "1x", "5x", "10x", "15x", "20x", "25x", "30x", "40x", "50x", "Max Summon" }
         local boosters = { "None", "Luck Booster", "Super Luck Booster", "Ultra Luck Booster" }
-        local banner, amount, booster = labels[1], "Max Summon", "None"
+        local bannersSelected, amount, boostersSelected = {labels[1]}, "Max Summon", {"None"}
         local controller = {enabled=false,busy=false,generation=0,nextAt=0,retryAt=0,pending={}}
         local statusLabel=selection:Label({Text="Status",Value="Off"})
         local resultLabel=selection:Label({Text="Last batch",Value="None"})
@@ -558,7 +578,7 @@ local function setup()
             pricing.storage=pricing.storage or optional(config,"ChampionStorageConfig")
             pricing.client=pricing.client or optional(services,"ClientBannerService")
         end
-        local function batchPlan()
+        local function planBanner(banner,booster)
             local id,boost=bannerIds[banner],boosterIds[booster]
             local def=pricing.banners and pricing.banners[id]
             local rules=pricing.bannerRules
@@ -609,18 +629,44 @@ local function setup()
             return {id=id,count=count,booster=boost,boostBefore=boostBefore,currency=def.pullCurrency,
                 before=balance,price=price,total=price*count,rolls=totalSummons(),banner=banner}
         end
+        local function batchPlan()
+            if #bannersSelected==0 then return nil,"Select banners" end
+            if #boostersSelected==0 then return nil,"Select luck boosters or None" end
+            local _,chosen=session.selection(boostersSelected)
+            local booster
+            for i=#boosters,1,-1 do
+                local name=boosters[i]; local id=boosterIds[name]
+                if chosen[name] and (not id or (tonumber(itemCount(id)) or 0)>0) then booster=name; break end
+            end
+            if not booster then return nil,"Waiting for selected luck boosters" end
+            local reason
+            for offset=1,#bannersSelected do
+                local index=((controller.bannerCursor or 0)+offset-1)%#bannersSelected+1
+                local plan,why=planBanner(bannersSelected[index],booster)
+                if plan then plan.bannerIndex=index; return plan end
+                reason=reason or why
+            end
+            return nil,reason or "No eligible selected banner"
+        end
         local function changed()
             controller.generation+=1
             controller.nextAt=0
             if controller.enabled and not controller.hold then show("On | Checking batch") end
         end
-        selection:Dropdown({Title="Summon Banner",Values=labels,Default=banner,Flag="SummonBanner",
-            Callback=function(v) if bannerIds[v] and banner~=v then banner=v; changed() end end})
+        selection:Dropdown({Title="Summon Banner",Values=labels,Multi=true,Default={labels[1]},Flag="SummonBanner",
+            Callback=function(v)
+                bannersSelected={}; for _,name in ipairs(session.selection(v)) do if bannerIds[name] then bannersSelected[#bannersSelected+1]=name end end
+                controller.bannerCursor=0; changed()
+            end})
         selection:Dropdown({Title="Summon Amount",Values=amounts,Default=amount,Flag="SummonAmount",
             Tooltip="Max uses the largest currently affordable, unlocked batch. The server validates the purchase.",
             Callback=function(v) if table.find(amounts,v) and amount~=v then amount=v; changed() end end})
-        selection:Dropdown({Title="Luck Booster",Values=boosters,Default=booster,Flag="SummonBoosterPlan",
-            Callback=function(v) if table.find(boosters,v) and booster~=v then booster=v; changed() end end})
+        selection:Dropdown({Title="Luck Booster",Values=boosters,Multi=true,Default={"None"},Flag="SummonBoosterPlan",
+            Tooltip="Uses strongest selected available booster; select None to allow unboosted summons.",
+            Callback=function(v)
+                boostersSelected={}; for _,name in ipairs(session.selection(v)) do if table.find(boosters,name) then boostersSelected[#boostersSelected+1]=name end end
+                changed()
+            end})
         selection:Toggle({Title="Auto Summon",Default=false,Flag="SummonAutoSummon",Callback=function(on)
             if controller.enabled==(on==true) then return end
             controller.enabled=on==true
@@ -775,6 +821,7 @@ local function setup()
                     show(("On | Opening %dx for %d gems"):format(plan.count,plan.total))
                     if not active() or next(controller.pending)~=nil then return "cancel" end
                     sent=plan
+                    controller.bannerCursor=plan.bannerIndex
                     local response,detail=endpoint:InvokeServer(plan.id,plan.count,plan.booster)
                     return batchResult(plan,response,detail)
                 end)
@@ -827,7 +874,7 @@ local function setup()
     do
         local Raids=Lobby:SubTab({Title="Raids",Icon="shield"})
         local card=Raids:Section({Title="Raid Selection",Side="Left"})
-        local raid={enabled=false,base="marines",tier=1,nextAt=0,revision=0}
+        local raid={enabled=false,base="marines",tier=1,selected={marines=true},tiers={1},nextAt=0,revision=0}
         local function raidRules()
             if not raid.rules then raid.rules={run=require(child(config,"RaidRun")),mode=require(child(config,"RaidMode")),
                 party=require(child(sharedModules,"PartyRules")),rewards=require(child(sharedModules,"WeeklyChallengeRewards")),
@@ -868,8 +915,8 @@ local function setup()
             if not raid.deps then raid.deps={lobby=require(child(services,"ClientLobbyService")),offers=require(child(services,"ClientRaidOfferService")),
                 rules=require(child(sharedModules,"PartyRules")),quests=require(child(services,"ClientQuestContext"))} end
             local d=raid.deps; local lobby=peek(d.lobby.CurrentLobby)
-            local plan,reason=d.rules.chooseChallenge(base,raid.tier,peek(d.quests),peek(data.Fusion.HighestRaidTier),peek(d.offers.OfferedPairs) or {})
-            if not plan then return false,reason or "Raid unavailable" end
+            local tier,reason=priority.raidTierFor(base,d,lobby)
+            if not tier then return false,reason or "Raid unavailable" end
             if lobby and (lobby.leaderUserId~=player.UserId or lobby.state~="selecting" or lobby.gamemodeId~="raid") then
                 return false,"Another lobby is active"
             end
@@ -884,8 +931,10 @@ local function setup()
         end
         local names={Marines="marines",["Curse City"]="curse_city",["Fire Clan"]="fire_clan",["Ant Hive"]="ant_hive"}
         local function changed() raid.revision=raid.revision+1; raid.nextAt=0; raid.failed=false; raid.selectionSent=nil; raid.readySent=nil; raid.deferUntil=nil; priority.nextAt=0 end
-        card:Dropdown({Title="Raid",Values={"Marines","Fire Clan","Curse City","Ant Hive"},Default="Marines",Flag="LobbyRaidSelection",Callback=function(v)
-            if names[v] then raid.base=names[v]; changed() end
+        card:Dropdown({Title="Raid",Values={"Marines","Fire Clan","Curse City","Ant Hive"},Multi=true,Default={"Marines"},Flag="LobbyRaidSelection",Callback=function(v)
+            raid.selected={}; raid.base=nil
+            for _,name in ipairs(session.selection(v)) do local id=names[name]; if id then raid.selected[id]=true; raid.base=raid.base or id end end
+            changed()
         end})
         -- Match ChallengeSummary.list: unlocked numbered tiers plus the next preview,
         -- retaining the original minimum of three. The server's PartyRules still gates entry.
@@ -905,24 +954,40 @@ local function setup()
             -- Normal accounts show the whole range. Bound UI allocation for extreme values.
             local first=last>1000 and last-999 or 1
             if first>1 then rows[#rows+1]="Tier 1" end
-            if selected>1 and (selected<first or selected>last) then rows[#rows+1]="Tier "..selected end
+            for _,n in ipairs(selected) do if n>1 and (n<first or n>last) then rows[#rows+1]="Tier "..n end end
             for n=first,last do rows[#rows+1]="Tier "..n end
             return rows
         end
         local lastOpened=openedTier()
-        local lastSelected=raid.tier
-        local tierDropdown=card:Dropdown({Title="Tier",Values=tierOptions(lastOpened,lastSelected),Default="Tier 1",Flag="LobbyRaidTier",Callback=function(v)
-            local n=tierNumber(v); if n and raid.tier~=n then raid.tier=n; changed() end
+        local lastSelected=table.concat(raid.tiers,",")
+        local tierDropdown=card:Dropdown({Title="Tier",Values=tierOptions(lastOpened,raid.tiers),Multi=true,Default={"Tier 1"},Flag="LobbyRaidTier",Callback=function(v)
+            raid.tiers={}; for _,name in ipairs(session.selection(v)) do local n=tierNumber(name); if n then raid.tiers[#raid.tiers+1]=n end end
+            table.sort(raid.tiers,function(a,b) return a>b end)
+            raid.tier=raid.tiers[1] or 1; changed()
         end})
+        function priority.raidTierFor(base,d,lobby)
+            local ctx,highest,offers=peek(d.quests),peek(data.Fusion.HighestRaidTier),peek(d.offers.OfferedPairs) or {}
+            local gd=lobby and lobby.gamemodeData
+            if gd and gd.baseId==base and table.find(raid.tiers,gd.tier) and (raid.selectionSent or raid.readySent) then
+                if d.rules.chooseChallenge(base,gd.tier,ctx,highest,offers) then return gd.tier end
+            end
+            local reason
+            for _,tier in ipairs(raid.tiers) do
+                local plan,why=d.rules.chooseChallenge(base,tier,ctx,highest,offers)
+                if plan then return tier end
+                reason=reason or why
+            end
+            return nil,reason or "Select raid tiers"
+        end
         function priority.refreshRaidTiers(now)
             if now<(raid.tierRefreshAt or 0) then return end
             raid.tierRefreshAt=now+1.5
             if peek(data.Status)~="ready" then return end
             local highest=openedTier()
-            if highest==lastOpened and raid.tier==lastSelected then return end
-            local selected=raid.tier
-            tierDropdown:Refresh(tierOptions(highest,selected),true)
-            lastOpened=highest; lastSelected=selected
+            local signature=table.concat(raid.tiers,",")
+            if highest==lastOpened and signature==lastSelected then return end
+            tierDropdown:Refresh(tierOptions(highest,raid.tiers),true)
+            lastOpened=highest; lastSelected=signature
         end
         card:Toggle({Title="Auto Start Raid",Flag="LobbyAutoStartRaid",Default=false,Callback=function(on) raid.enabled=on==true; changed() end})
         -- Intermissions are server-replicated; never infer a card or stage from UI text.
@@ -1173,7 +1238,7 @@ local function setup()
         end
         -- End-of-run votes and reward dismissal are independent of raid-start automation.
         local finish = {autoContinue=false,returnToLobby=false,retry=false,nextTier=false,nextAt=0}
-        local t={id="infinite",enabled=false,farm=false,claim=false,returnEnabled=false,rank=2,revision=0,nextAt=0}
+        local t={id="infinite",selected={infinite=true},enabled=false,farm=false,claim=false,returnEnabled=false,rank=2,revision=0,nextAt=0}
         priority.tower=t
         local watchers={}
         function t.show(name,value)
@@ -1186,8 +1251,10 @@ local function setup()
             local tc=Towers:Section({Title="Tower Selection",Side="Left"})
             local tw=Towers:Section({Title="Tower Progress",Side="Right"})
             for _,name in ipairs({"Status","Claims Left","Best Infinite Floor","Last Cleared","Tired Champions"}) do watchers[name]={element=tw:Label({Text=name,Value="—"})} end
-            tc:Dropdown({Title="Tower",Values={{Title="Infinite Tower",Value="infinite"},{Title="Elemental Tower",Value="elemental"}},Default="infinite",Flag="LobbyTowerSelection",Callback=function(v)
-            if v=="infinite" or v=="elemental" then t.id=v; towerChanged() end
+            tc:Dropdown({Title="Tower",Values={{Title="Infinite Tower",Value="infinite"},{Title="Elemental Tower",Value="elemental"}},Multi=true,Default={"infinite"},Flag="LobbyTowerSelection",Callback=function(v)
+            t.selected={}; t.id=nil
+            for _,id in ipairs(session.selection(v)) do if id=="infinite" or id=="elemental" then t.selected[id]=true; t.id=t.id or id end end
+            towerChanged()
         end})
         tc:Toggle({Title="Auto Start Tower",Flag="LobbyAutoStartTower",Default=false,Callback=function(on) t.enabled=on==true; towerChanged() end})
         tc:Toggle({Title="Auto Farm Tower",Flag="LobbyAutoFarmTower",Default=false,Callback=function(on) t.farm=on==true end})
@@ -1629,13 +1696,13 @@ local function setup()
                     if not raid.deps then raid.deps={lobby=require(child(services,"ClientLobbyService")),offers=require(child(services,"ClientRaidOfferService")),
                         rules=require(child(sharedModules,"PartyRules")),quests=require(child(services,"ClientQuestContext"))} end
                     local d=raid.deps; local lobby=peek(d.lobby.CurrentLobby)
-                    local plan=d.rules.chooseChallenge(base,raid.tier,peek(d.quests),peek(data.Fusion.HighestRaidTier),peek(d.offers.OfferedPairs) or {})
-                    if not plan then return end -- unoffered, locked or unavailable: wait for native eligibility
+                    local tier=priority.raidTierFor(base,d,lobby)
+                    if not tier then return end -- unoffered, locked or unavailable: wait for native eligibility
                     if lobby and (lobby.leaderUserId~=player.UserId or lobby.state~="selecting" or lobby.gamemodeId~="raid") then return end
                     local gd=lobby and lobby.gamemodeData
-                    if not gd or gd.baseId~=base or gd.tier~=raid.tier then
+                    if not gd or gd.baseId~=base or gd.tier~=tier then
                         if raid.selectionSent then return end
-                        raid.selectionSent=now; network.Lobby_SetChosenChallenge:FireServer(base,raid.tier); return
+                        raid.selectionSent=now; network.Lobby_SetChosenChallenge:FireServer(base,tier); return
                     end
                     if table.find(lobby.readyUserIds or {},player.UserId) then return end
                     local ready=peek(d.lobby.ReadyStatus)
@@ -2128,8 +2195,10 @@ local function setup()
             if quest.active or quest.combat then resetFarm() end
             quest.active=false; quest.combat=false; quest.objective=nil; quest.route=nil; quest.stageActivity=nil
         end
-        local questDropdown=selectCard:Dropdown({Title="Quest",Flag="MiscQuestSelected",Values=options,Search=true,AllowNone=true,
-            Callback=function(value) quest.selected=type(value)=="string" and value or nil; changed() end})
+        local questDropdown=selectCard:Dropdown({Title="Quest",Flag="MiscQuestSelected",Values=options,Multi=true,Default={},Search=true,AllowNone=true,
+            Callback=function(value)
+                quest.selections=session.selection(value); quest.selected=quest.selections[1]; changed()
+            end})
         -- Only server-confirmed hand-ins count as completed. Keep IDs stable across title refreshes.
         local lastCompletionSignature, nextCompletionRefresh
         quest.refreshList=function(now)
@@ -2321,7 +2390,7 @@ local function setup()
         local evolveCard = Upgrades:Section({Title="Evolution", Side="Right"})
         local ascendCard = Upgrades:Section({Title="Ascension", Side="Right"})
         local statCard = Upgrades:Section({Title="Stat Reroll",Side="Left"})
-        local U = {stats={enabled=false,grade="S",wanted={strength=true,spirit=true,vitality=true},revision=0},trait={enabled=false,slot="1",wanted={},revision=0}, evolve={enabled=false,revision=0},
+        local U = {stats={enabled=false,grade="S",wanted={strength=true,spirit=true,vitality=true},revision=0},trait={enabled=false,slots={"1"},wanted={},revision=0}, evolve={enabled=false,revision=0},
             ascend={enabled=false,autoFill=true,mode="Selected Champion",rarities={},revision=0},
             nextAt=0, nextUI=0, cursor=0, busy=false, stepping=false, pending=nil, deps={}, labels={}, watchers={}, lists={}}
         local function obs(name)
@@ -2371,6 +2440,14 @@ local function setup()
             local uid=value:match("%[([^%[%]]+)%]$")
             if uid and champions[uid] then return uid end
         end
+        local function selectedUIDs(values,champions)
+            local out,seen={},{}
+            for _,value in ipairs(session.selection(values)) do
+                local uid=selectedUID(value,champions)
+                if uid and not seen[uid] then seen[uid]=true; out[#out+1]=uid end
+            end
+            return out,seen
+        end
         local function championList(champions,kind,equipped,cache)
             local rows,active={},{}
             for _,uid in ipairs(equipped or {}) do active[uid]=true end
@@ -2414,10 +2491,10 @@ local function setup()
         local function registerList(card,kind,flag,title)
             local job=U[kind]; local rows=readList(kind)
             local list={signature=listSignature(rows)}; U.lists[kind]=list
-            list.element=card:Dropdown({Title=title,Values=rows,AllowNone=true,Search=true,Flag=flag,
+            list.element=card:Dropdown({Title=title,Values=rows,Multi=true,Default={},AllowNone=true,Search=true,Flag=flag,
                 Callback=function(v)
                     if list.refreshing then return end
-                    job.label=type(v)=="string" and v or nil; change(job)
+                    job.selected=session.selection(v); change(job)
                 end})
         end
         local function updateLists(champions,force,equipped)
@@ -2427,22 +2504,18 @@ local function setup()
                 if force then list.failed=false end
                 if not list.failed then
                     local rows=championList(champions,kind,equipped,cache); local sig=listSignature(rows)
-                    local job=U[kind]; local previous=job.label
-                    local uid=selectedUID(previous,champions); local keep=nil
-                    if uid then for _,row in ipairs(rows) do if row.Value==uid then keep=uid; break end end end
-                    if force or sig~=list.signature or previous~=keep then
+                    local job=U[kind]; local previous=job.selected or {}
+                    local _,wanted=selectedUIDs(previous,champions); local keep={}
+                    for _,row in ipairs(rows) do if wanted[row.Value] then keep[#keep+1]=row.Value end end
+                    local differs=table.concat(previous,"\0")~=table.concat(keep,"\0")
+                    if force or sig~=list.signature or differs then
                         list.refreshing=true
                         local ok=pcall(function()
                             list.element:Refresh(rows,true)
-                            local current=list.element:Get()
-                            if current~=keep and not (not current and not keep) then list.element:Set(keep) end
+                            list.element:Set(keep)
                         end)
                         list.refreshing=false
-                        -- A change in title or level must not restart an upgrade or lose its UID.
-                        if previous~=keep then
-                            job.label=keep
-                            if uid~=keep or not uid then change(job) end
-                        end
+                        if differs then job.selected=keep; change(job) end
                         if ok then list.signature=sig else list.failed=true end
                     end
                 end
@@ -2468,8 +2541,9 @@ local function setup()
         local traitNames,traitIDs={},{}
         do local ok,names,ids=pcall(traitList); if ok then traitNames,traitIDs=names,ids end end
         registerList(traitCard,"trait","LobbyTraitChampion","Champion")
-        traitCard:Dropdown({Title="Trait Slot",Values={"1","2"},Default="1",Flag="LobbyTraitSlot",Callback=function(v)
-            if v=="1" or v=="2" then U.trait.slot=v; change(U.trait) end
+        traitCard:Dropdown({Title="Trait Slot",Values={"1","2"},Multi=true,Default={"1"},Flag="LobbyTraitSlot",Callback=function(v)
+            U.trait.slots={}; for _,slot in ipairs(session.selection(v)) do if slot=="1" or slot=="2" then U.trait.slots[#U.trait.slots+1]=slot end end
+            change(U.trait)
         end})
         local traitSelect=traitCard:Dropdown({Title="Desired Traits",Values=traitNames,Multi=true,AllowNone=true,Search=true,Default={},Flag="LobbyDesiredTraits",Callback=function(v)
             if U.trait.refreshing then return end
@@ -2516,17 +2590,17 @@ local function setup()
             if type(c)~="table" or type(i)~="table" or type(e)~="table" or type(r)~="table" then return nil end
             return {champions=c,items=i,equipped=e,repaired=r}
         end
-        local function traitPlan(s,report)
-            local j=U.trait; local uid=selectedUID(j.label,s.champions); local defs=dep("TraitDefs")
+        local function traitOne(s,report,uid,slot)
+            local j=U.trait; local defs=dep("TraitDefs")
             local tokens=s.items[defs.REROLL_CURRENCY] or 0
             if report then show("traitTokens",tokens) end
             if not uid then if report then show("traitCurrent","Select champion") end; return nil,"Select champion" end
-            local c=s.champions[uid]; local current=(c.traits or {})[j.slot]
+            local c=s.champions[uid]; local current=(c.traits or {})[slot]
             local d=current and defs.tryGet(current)
-            if report then show("traitCurrent",d and d.displayName or current or "None") end
-            if not defs.isSlotUnlocked(c,j.slot) then return nil,"Unlocks at "..defs.getSlotStarRequirement(j.slot,c.id).." stars" end
+            if report then show("traitCurrent",champName(c).." | Slot "..slot..": "..tostring(d and d.displayName or current or "None")) end
+            if not defs.isSlotUnlocked(c,slot) then return nil,"Unlocks at "..defs.getSlotStarRequirement(slot,c.id).." stars" end
             local wanted={}; local other={}
-            for slot,id in pairs(c.traits or {}) do if slot~=j.slot then other[id]=true end end
+            for otherSlot,id in pairs(c.traits or {}) do if otherSlot~=slot then other[id]=true end end
             for name in pairs(j.wanted) do local id=traitIDs[name]; if id then wanted[id]=true end end
             if current and wanted[current] then return nil,"Desired trait obtained" end
             local eligible=false
@@ -2536,10 +2610,9 @@ local function setup()
             if tokens<defs.REROLL_COST then return nil,"Not enough trait tokens" end
             -- Explicit desired-trait selection controls stopping, regardless of the current rarity.
             -- Unselected Mythic/Cosmic traits may be replaced; server eligibility still applies.
-            return {kind="trait",uid=uid,slot=j.slot,current=current,tokens=tokens,currency=defs.REROLL_CURRENCY,wanted=wanted},"Ready"
+            return {kind="trait",uid=uid,slot=slot,current=current,tokens=tokens,currency=defs.REROLL_CURRENCY,wanted=wanted},"Ready"
         end
-        local function evolvePlan(s,report)
-            local j=U.evolve; local uid=selectedUID(j.label,s.champions)
+        local function evolveOne(s,report,uid)
             if not uid then if report then show("evolveTarget","Select champion");show("evolveReq","—") end; return nil,"Select champion" end
             local c=s.champions[uid]; local rules=dep("EvolveRules"); local recipe=rules.recipeFor(c.id)
             if not recipe then return nil,"No further evolution" end
@@ -2558,9 +2631,9 @@ local function setup()
             if not c or rules.starUpBlock(c) then return nil,"Max stars or unavailable" end
             local protected=equippedFn(s.equipped,s.champions,true)
             -- Also reserve champions selected in the other upgrade workflows.
-            local traitUID=selectedUID(U.trait.label,s.champions); local evolveUID=selectedUID(U.evolve.label,s.champions)
-            local statUID=selectedUID(U.stats.label,s.champions)
-            local function blocked(donor) return protected(donor) or donor==traitUID or donor==evolveUID or donor==statUID end
+            local _,traitUIDs=selectedUIDs(U.trait.selected,s.champions); local _,evolveUIDs=selectedUIDs(U.evolve.selected,s.champions)
+            local _,statUIDs=selectedUIDs(U.stats.selected,s.champions); local _,ascendUIDs=selectedUIDs(U.ascend.selected,s.champions)
+            local function blocked(donor) return protected(donor) or traitUIDs[donor] or evolveUIDs[donor] or statUIDs[donor] or ascendUIDs[donor] end
             local donors,owned=rules.autoFill(s.champions,uid,blocked,{})
             local need=cfg.getStarUpCost(c.id,c.stars); local value=0
             for _,id in ipairs(donors) do value=value+cfg.getStarWorth(c.id,s.champions[id].stars) end
@@ -2573,9 +2646,14 @@ local function setup()
             local j=U.ascend
             if not j.autoFill then return nil,"Enable Auto Fill to select copies" end
             if j.mode=="Selected Champion" then
-                local uid=selectedUID(j.label,s.champions)
-                if not uid then if report then show("ascendCopies","—") end; return nil,"Select champion" end
-                local p,why,info=ascendOne(s,uid); if report then show("ascendCopies",info or "—") end; return p,why
+                local ids=selectedUIDs(j.selected,s.champions); local reason
+                for _,uid in ipairs(ids) do
+                    local p,why,info=ascendOne(s,uid)
+                    if p then if report then show("ascendCopies",champName(s.champions[uid])..": "..(info or "—")) end; return p,why end
+                    reason=reason or why
+                end
+                if report then show("ascendCopies",#ids.." selected") end
+                return nil,reason or "Select champions"
             end
             local ids={}
             for uid,c in pairs(s.champions) do
@@ -2598,8 +2676,8 @@ local function setup()
             if report then show("ascendCopies",#ids.." matching champions") end
             return nil,#ids==0 and "Select owned rarities" or "No eligible ascension"
         end
-        local function statPlan(s,report)
-            local j=U.stats; local uid=selectedUID(j.label,s.champions)
+        local function statOne(s,report,uid)
+            local j=U.stats
             local rules=dep("StatRolls"); local cfg=dep("StatRollConfig",config)
             if report then show("statsItems",(s.items[cfg.REROLL_ITEM] or 0).." / "..(s.items[cfg.LOCK_ITEM] or 0)); show("statsCost","—") end
             if not uid then if report then show("statsCurrent","Select champion") end; return nil,"Select champion" end
@@ -2615,7 +2693,7 @@ local function setup()
                 summary[#summary+1]=stat.displayName..":"..grade
                 if not j.wanted[stat.id] or rank[grade]>=target then locks[#locks+1]=stat.id else missing=missing+1 end
             end
-            if report then show("statsCurrent",table.concat(summary," | ")) end
+            if report then show("statsCurrent",champName(c).." | "..table.concat(summary," | ")) end
             if not next(j.wanted) then return nil,"Select stats" end
             if missing==0 then return nil,"Target grades obtained" end
             local cost=rules.getRerollCost(#locks)
@@ -2623,6 +2701,29 @@ local function setup()
             for id,amount in pairs(cost) do if (s.items[id] or 0)<amount then return nil,"Not enough "..id end end
             return {kind="stats",uid=uid,locks=locks,currency=cfg.REROLL_ITEM,tokens=s.items[cfg.REROLL_ITEM] or 0},"Ready"
         end
+        -- Choose the first eligible selected champion/slot; completed or locked entries never block later entries.
+        local function traitPlan(s,report)
+            local ids=selectedUIDs(U.trait.selected,s.champions); local reason
+            for _,uid in ipairs(ids) do
+                for _,slot in ipairs(U.trait.slots) do
+                    local p,why=traitOne(s,report,uid,slot)
+                    if p then return p,why end
+                    reason=reason or why
+                end
+            end
+            return nil,reason or (#ids==0 and "Select champions" or "Select trait slots")
+        end
+        local function multiPlan(job,one,s,report)
+            local reason
+            for _,uid in ipairs(selectedUIDs(job.selected,s.champions)) do
+                local p,why=one(s,report,uid)
+                if p then return p,why end
+                reason=reason or why
+            end
+            return nil,reason or "Select champions"
+        end
+        local function evolvePlan(s,report) return multiPlan(U.evolve,evolveOne,s,report) end
+        local function statPlan(s,report) return multiPlan(U.stats,statOne,s,report) end
         local planners={traitPlan,evolvePlan,ascendPlan,statPlan}; local kinds={"trait","evolve","ascend","stats"}
         local function pause(kind,reason)
             local j=U[kind]; j.block=tostring(reason); notice("Upgrades",kind..": "..j.block)
@@ -2677,9 +2778,8 @@ local function setup()
                     job.retryAt=os.clock()+math.max(1,job.interval or 0)
                 end
                 p.result=res.traitId; p.statRolls=res.statRolls; p.deadline=os.clock()+10; p.revision=revision; U.pending=p
-                -- A desired result is authoritative; never reroll it while replication catches up.
-                if p.kind=="trait" and p.wanted[p.result] and job.revision==revision then job.block="Desired trait obtained" end
-                if p.kind=="evolve" and job.revision==revision then job.block="Evolution complete" end
+                -- Pending confirmation serializes upgrades; planners skip completed entries after replication.
+                -- Do not block the whole multi-selection when one champion or trait slot finishes.
             end)
         end
         local function stepUpgrades(now)
@@ -3313,7 +3413,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         if not summary or not summary.centroid or packs.packOwner(pack) then return false end
         for _, enemy in ipairs(summary.members) do
             local hp = world:get(enemy, components.CurrentHealth)
-            if (farm.activeMode == "quest" and quest.matches and quest.matches(enemy) or farm.activeMode ~= "quest" and isCombatEnemy(enemy)) and type(hp) == "number" and hp > 0 and world:has(enemy, components.Targetable)
+            if (farm.activeMode == "quest" and quest.matches and quest.matches(enemy) or farm.activeMode ~= "quest" and isCombatEnemy(enemy, farm.activeMode == "raid")) and type(hp) == "number" and hp > 0 and world:has(enemy, components.Targetable)
                 and not world:has(enemy, components.Sealed) and not world:has(enemy, components.OtherWorld)
                 and teamUtils.areEntitiesHostile(entity, enemy) then return true end
         end
@@ -3432,12 +3532,16 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         local r={hp=0,maxhp=0,count=0,gold=0,xp=0,boss=false,selected=false,ids={},members={},names={}}
         for _,enemy in ipairs(summary.members) do
             local hp=world:get(enemy,components.CurrentHealth)
-            if S.finite(hp) and isCombatEnemy(enemy) and world:has(enemy,components.Targetable)
+            if S.finite(hp) and isCombatEnemy(enemy, farm.activeMode == "raid") and world:has(enemy,components.Targetable)
                 and not world:has(enemy,components.Sealed) and not world:has(enemy,components.OtherWorld)
                 and teamUtils.areEntitiesHostile(entity,enemy) then
                 local id=world:get(enemy,components.Character)
                 local level=world:get(enemy,components.CharacterLevel)
                 local def=S.defs[id]
+                if not def and farm.activeMode=="raid" then
+                    local ok,objective=pcall(characterDefs.get,id)
+                    if ok then def=objective end
+                end
                 local maxhp=world:get(enemy,components.MaxHealth)
                 r.hp=r.hp+hp; r.maxhp=r.maxhp+(S.finite(maxhp) and math.max(maxhp,hp) or hp)
                 r.count=r.count+1; r.members[enemy]=hp
@@ -3962,7 +4066,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 local centerDistance = centerOffset.X ^ 2 + centerOffset.Z ^ 2
                 for _, enemy in ipairs(summary.members) do
                     local health = world:get(enemy, components.CurrentHealth)
-                    if isCombatEnemy(enemy) and type(health) == "number" and health > 0
+                    if isCombatEnemy(enemy, workspace:GetAttribute("GamemodeId") == "raid") and type(health) == "number" and health > 0
                         and world:has(enemy, components.Targetable)
                         and not world:has(enemy, components.Sealed)
                         and orderable(enemy, world:get(enemy, components.CharacterModel)) then
@@ -4397,6 +4501,57 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 if type(flags)=="table" then fresh.worldFlags=flags end
                 if type(metGivers)=="table" then fresh.metGivers=metGivers end
                 ctx=fresh
+            end
+            -- Retain the current target while a request or stage is in flight.
+            if workspace:GetAttribute("GamemodeId")=="overworld" and not quest.busy and (not quest.pending or now>=quest.pending.untilAt) then
+                local first,ready
+                for _,selected in ipairs(quest.selections or {quest.selected}) do
+                    local candidate=chooseQuest(catalog,ctx,selected)
+                    local candidateDef=candidate and catalog.getQuest(candidate)
+                    if candidateDef then
+                        local st=logic.getQuestState(candidate,ctx)
+                        if st~="claimed" then
+                            first=first or selected
+                            local offer=st=="locked" and logic.getOffer(candidate,ctx)
+                            local meta=catalog.resolve(candidate)
+                            local line=meta and catalog.getLine(meta.line)
+                            local released=not line or dep("QuestRelease").isReleased(line)
+                            local eligible=st=="claimable" or (st=="locked" and offer and offer.available==true)
+                            if st~="locked" and st~="claimable" then
+                                local record=(ctx.questProgress or {})[candidate]
+                                local evaluated=logic.evaluateQuest(candidateDef,ctx,record)
+                                local _,obj=logic.nextObjective(candidateDef,evaluated)
+                                local supported={kill=true,collect=true,flag=true,find=true,meet=true,mission=true,repair=true}
+                                eligible=obj and (supported[obj.kind] or bossWorld(obj)~=nil)
+                            end
+                            if released and eligible then
+                                ready=ready or selected
+                                if selected==quest.selected then ready=selected; break end
+                            end
+                        end
+                    end
+                end
+                local selected=ready or first
+                if selected and selected~=quest.selected then
+                    release(); quest.selected=selected; quest.pending=nil; quest.offerFallback=nil; quest.lastRejection=nil
+                end
+            end
+            -- After a teleport, the saved selection list may start with a different quest.
+            -- Recover the selected quest whose current prerequisite owns the active stage.
+            if workspace:GetAttribute("GamemodeId")=="stage" and not quest.stageActivity then
+                local gs=RS:FindFirstChild("GamemodeState")
+                local activity=gs and gs:GetAttribute("ActivityId")
+                if activity then
+                    for _,selected in ipairs(quest.selections or {quest.selected}) do
+                        local candidate=chooseQuest(catalog,ctx,selected)
+                        local candidateDef=candidate and catalog.getQuest(candidate)
+                        local matches=false
+                        for _,obj in ipairs(candidateDef and candidateDef.objectives or {}) do
+                            if activityFor(obj)==activity then matches=true; break end
+                        end
+                        if matches then quest.selected=selected; break end
+                    end
+                end
             end
             local id=chooseQuest(catalog,ctx,quest.selected)
             local def=id and catalog.getQuest(id)
