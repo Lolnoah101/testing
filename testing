@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.5.18 | Bulk merchant purchases and validated banner batches
+-- HollowMoonHub | v1.5.19 | One-second summon decline retry
 -- Server combat rules remain authoritative.
-local VERSION = "1.5.18"
+local VERSION = "1.5.19"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -806,8 +806,11 @@ local function setup()
                     controller.nextAt=finished+0.5
                     show("On | "..reason)
                 elseif result=="rejected" or result=="throttled" then
-                    controller.interval=session.rateDelay(controller.interval)
-                    local delay=result=="throttled" and controller.interval or math.max(5,controller.interval)
+                    local delay=1
+                    if result=="throttled" then
+                        controller.interval=session.rateDelay(controller.interval)
+                        delay=controller.interval
+                    end
                     controller.retryAt=finished+delay
                     lastBatch(("%dx | %s"):format(sent.count,reason))
                     show(("On | Retry in %ds"):format(delay))
