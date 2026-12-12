@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.5.21 | Raid Ant Egg targeting
+-- HollowMoonHub | v1.5.41 | Separate raid movement
 -- Server combat rules remain authoritative.
-local VERSION = "1.5.21"
+local VERSION = "1.5.41"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -172,6 +172,8 @@ local function setup()
     local function isCombatEnemy(enemy, includeRaidObjectives)
         local id = world:get(enemy, components.Character)
         if type(id) ~= "string" then return false end
+        if session.giftEnabled and workspace:GetAttribute("GamemodeId")=="overworld" and id:match("^christmas_gift_") then return true end
+        if session.giftTargets and session.giftTargets[id] then return true end
         local cached = definitionCache[id]
         if cached == nil then
             local ok, def = pcall(characterDefs.get, id)
@@ -191,6 +193,10 @@ local function setup()
     local farm = { enabled = false, raidEnabled = false, method = "Tween", position = "Behind", distance = 5,
         levelMode = "Smart Farm", tweenMaxSpeed = 80,
         generation = 0, nextScan = 0, nextMove = 0, moveDeadline = 0, arrived = false }
+    farm.raidMovement={method="Tween",position="Behind",distance=5,tweenMaxSpeed=80}
+    function farm.activeSettings()
+        return workspace:GetAttribute("GamemodeId")=="raid" and farm.raidMovement or farm
+    end
     -- Check only the tracked pack, not the entire world, on a fast tick.
     -- Native activeMembers excludes Dying/KnockedOut; also require positive HP.
     function farm.packAlive(pack)
@@ -250,9 +256,9 @@ local function setup()
         return nil
     end
     -- Concrete modes are resolved inside four priority categories.
-    priority.groups={Raids={"Marines Raid","Fire Clan Raid","Curse City Raid","Ant Hive Raid"},
+    priority.groups={Raids={"Marines Raid","Fire Clan Raid","Curse City Raid","Ant Hive Raid","Holiday Raid"},
         Towers={"Infinite Tower","Elemental Tower"},Quests={"Quests"},["Regular Farm"]={"Regular Farm"}}
-    priority.raidIds={["Marines Raid"]="marines",["Fire Clan Raid"]="fire_clan",["Curse City Raid"]="curse_city",["Ant Hive Raid"]="ant_hive"}
+    priority.raidIds={["Marines Raid"]="marines",["Fire Clan Raid"]="fire_clan",["Curse City Raid"]="curse_city",["Ant Hive Raid"]="ant_hive",["Holiday Raid"]="christmas"}
     priority.towerIds={["Infinite Tower"]="infinite",["Elemental Tower"]="elemental"}
     function priority.category(name)
         if priority.raidIds[name] then return "Raids" end
@@ -370,7 +376,38 @@ local function setup()
         transit.added = character.DescendantAdded:Connect(track)
         for _, part in ipairs(character:GetDescendants()) do track(part) end
     end
-    stopFarmMovement = function()
+    -- Only restore anchors that this controller owns; never change an externally anchored root.
+    function farm.releaseBelow()
+        local held=farm.belowHold
+        farm.belowHold=nil
+        if not held then return end
+        pcall(function()
+            local root=held.root
+            if not root.Parent then return end
+            if not held.wasAnchored and held.ground then
+                root.CFrame=CFrame.new(held.ground)*root.CFrame.Rotation
+                root.AssemblyLinearVelocity=Vector3.zero
+                root.AssemblyAngularVelocity=Vector3.zero
+            end
+            root.Anchored=held.wasAnchored
+        end)
+    end
+    function farm.holdBelow(root,goal,ground)
+        if farm.belowHold and farm.belowHold.root~=root then farm.releaseBelow() end
+        if not farm.belowHold then
+            if root.Anchored then return false end
+            farm.belowHold={root=root,wasAnchored=root.Anchored,ground=ground}
+        end
+        local held=farm.belowHold
+        held.ground=ground or held.ground
+        root.Anchored=true
+        root.AssemblyLinearVelocity=Vector3.zero
+        root.AssemblyAngularVelocity=Vector3.zero
+        root.CFrame=CFrame.new(goal)*root.CFrame.Rotation
+        return true
+    end
+    stopFarmMovement = function(keepBelow)
+        if not keepBelow then farm.releaseBelow() end
         farm.releaseTransit()
         farm.generation += 1
         farm.tweenGoal, farm.tweenSpeed = nil, 0
@@ -384,7 +421,13 @@ local function setup()
         farm.moveOwner = nil
     end
     stopGoldMovement = function()
-        if farm.moveOwner == "gold" then stopFarmMovement() end
+        if farm.moveOwner == "gold" then
+            local keep=farm.activeSettings().position=="Below" and (state.gold or farm.activeMode~=nil)
+                and not priority.travelBusy
+            stopFarmMovement(keep)
+        elseif not state.gold and not farm.activeMode and farm.belowHold then
+            farm.releaseBelow()
+        end
         goldTarget, goldDeadline, goldMoving = nil, 0, false
     end
     -- One shared movement/combat controller; the active game mode chooses its owner.
@@ -400,6 +443,7 @@ local function setup()
         end
         if priority.travelBusy or priority.owner=="Raids" or priority.owner=="Towers" then return nil end
         if quest.active then return quest.combat and "quest" or nil end
+        if session.giftEnabled and session.giftAvailable then return "gift" end
         if farm.enabled and priority.owner=="Regular Farm" then return "normal" end
         return nil
     end
@@ -423,7 +467,8 @@ local function setup()
     farmMovement:Dropdown({ Title = "Farm Method", Values = { "Teleport", "Tween", "Legit" },
         Default = "Tween", Flag = "FarmMethod", Callback = function(value)
             if (value == "Teleport" or value == "Tween" or value == "Legit") and farm.method ~= value then
-                farm.method = value; stopFarmMovement(); farm.nextScan = 0
+                farm.method = value
+                if workspace:GetAttribute("GamemodeId")~="raid" then stopFarmMovement(); farm.nextScan = 0 end
             end
         end })
     farmMovement:Slider({ Title = "Tween Speed", Min = 20, Max = 200, Step = 5, Default = 80,
@@ -439,13 +484,15 @@ local function setup()
     farmMovement:Dropdown({ Title = "Farm Position", Values = { "Above", "Behind", "Below" },
         Default = "Behind", Flag = "FarmPosition", Callback = function(value)
             if (value == "Above" or value == "Behind" or value == "Below") and farm.position ~= value then
-                farm.position = value; stopFarmMovement(); farm.nextScan = 0
+                farm.position = value
+                if workspace:GetAttribute("GamemodeId")~="raid" then stopFarmMovement(); farm.nextScan = 0 end
             end
         end })
     farmMovement:Slider({ Title = "Farm Distance", Min = 1, Max = 10, Step = 1, Default = 5,
         Suffix = " studs", Flag = "FarmDistance", Callback = function(value)
             if type(value) == "number" and farm.distance ~= math.clamp(value, 1, 10) then
-                farm.distance = math.clamp(value, 1, 10); stopFarmMovement(); farm.nextScan = 0
+                farm.distance = math.clamp(value, 1, 10)
+                if workspace:GetAttribute("GamemodeId")~="raid" then stopFarmMovement(); farm.nextScan = 0 end
             end
         end })
     local farmTargets = FarmTab:Section({ Title = "Farming", Side = "Right" })
@@ -461,7 +508,7 @@ local function setup()
         local values={}
         for _,id in ipairs(characterDefs.ids()) do
             local ok,def=pcall(characterDefs.get,id)
-            if ok and def.enemyRank and not def.object and def.released~=false then
+            if ok and def.enemyRank and (not def.object or id:match("^christmas_gift_")) and def.released~=false then
                 table.insert(values,{Title=def.displayName or id,Value=id,Description=def.world})
                 farm.smart.defs[id]=def
             end
@@ -474,7 +521,9 @@ local function setup()
                     local id=x==true and k or x
                     if farm.smart.defs[id] then chosen[id]=true end
                 end
-                farm.smart.selected=chosen; farm.nextScan=0
+                farm.smart.selected=chosen; session.giftTargets={}
+                for id in pairs(chosen) do if id:match("^christmas_gift_") then session.giftTargets[id]=true end end
+                farm.nextScan=0
             end})
         local card=FarmTab:Section({Title="Farm Statistics",Side="Right"})
         for _,name in ipairs({"Target","Learning","Gold Drops / Min","Team XP / Min","Average Clear Time","Groups / Min","Groups Analyzed"}) do
@@ -588,14 +637,7 @@ local function setup()
             if pricing.client and pricing.client.IsPulling and pricing.client.IsPulling() then
                 return nil,"Waiting for manual summon"
             end
-            local champions=observed("Champions")
-            local capacity=observed("ChampionStorageCapacity")
-            -- The optional roster snapshot is not a prerequisite for planning a valid pull.
-            -- Honor known full storage; unknown or partial capacity is handled by the server.
-            if type(champions)=="table" and session.validCount(capacity) and pricing.storage
-                and not pricing.storage.canSummon(champions,capacity) then
-                return nil,"Champion storage full"
-            end
+            -- Do not block on a local inventory check; the server decides whether a pull can proceed.
             if not rules.isUnlocked(id,{unlocked=observed("UnlockedBanners"),cleared=observed("ClearedBosses"),tutorialStep=observed("TutorialStep")}) then
                 return nil,"Selected banner locked"
             end
@@ -605,7 +647,7 @@ local function setup()
             if pricing.events and pricing.eventRules then
                 local active=peek(pricing.events.Running)
                 if type(active)=="table" then
-                    local factor=pricing.eventRules.multiplier(active,"banner_pull_cost",id)
+                    local factor=pricing.eventRules.multiplier(active,"banner_pull_cost",id,observed("EventPicks"))
                     if type(factor)=="number" and factor>0 and factor<math.huge then multiplier=factor end
                 end
             end
@@ -674,40 +716,28 @@ local function setup()
             changed()
             show("On | Checking batch")
         end})
-        local rarityNames={ "Rare", "Epic", "Legendary", "Mythic", "Cosmic" }
-        local workflows={
-            {name="Auto Dismantle",key="Dismantle",modes={"None","Non-Shiny","All"},count=4,disabled="All",map={None="All",["Non-Shiny"]="Shinies",All="None"}},
-            {name="Auto Lock",key="Lock",modes={"None","Shinies","All"},count=5,disabled="None",map={None="None",Shinies="Shinies",All="All"}},
-            {name="Auto Skip",key="Skip",modes={"None","Non-Shiny","All"},count=4,disabled="None",map={None="None",["Non-Shiny"]="NonShiny",All="All"}},
-        }
-        local function queueRule(spec, rarity)
-            local id="Auto"..spec.key..(rarity=="Cosmic" and "Secret" or rarity)
-            local value=spec.enabled and spec.map[spec.rules[rarity] or "None"] or spec.disabled
-            controller.pending[id]={value=value,deadline=0,sent=false}
-            controller.ruleError=nil
-        end
-        local function addWorkflow(spec)
-            spec.enabled=false
-            spec.rules={}
-            local group=actions:Group({Title=spec.name,Opened=false})
-            -- The simulated workflow toggles are not migrated as enabled, to avoid unexpected real dismantles.
-            group:Toggle({Title=spec.name,Default=false,Callback=function(on)
-                local enabled=on==true
-                if enabled==spec.enabled then return end
-                spec.enabled=enabled
-                for i=1,spec.count do queueRule(spec,rarityNames[i]) end
-            end})
-            local function addRarity(rarity)
-                group:Dropdown({Title=rarity,Values=spec.modes,Default="None",Flag="SummonPlan"..spec.key..rarity,
+        -- Winter update uses one mutually exclusive action per rarity and shiny state.
+        local rarityNames={"Rare","Epic","Legendary","Mythic","Cosmic"}
+        local summonChoices={}
+        local settingsGroup=actions:Group({Title="Summon Settings",Opened=false})
+        for _,rarity in ipairs(rarityNames) do
+            local serverRarity=rarity=="Cosmic" and "Secret" or rarity
+            local values=rarity=="Cosmic" and {"Keep","Lock"} or {"Keep","Lock","Dismantle"}
+            for _,variant in ipairs({"Normal","Shiny"}) do
+                local id="Summon"..serverRarity..(variant=="Shiny" and "Shiny" or "")
+                settingsGroup:Dropdown({Title=rarity.." "..variant,Values=values,Default="Keep",
+                    Flag="WinterSummon"..serverRarity..variant,
                     Callback=function(value)
-                        if spec.map[value]==nil then return end
-                        spec.rules[rarity]=value
-                        if spec.enabled then queueRule(spec,rarity) end
+                        if table.find(values,value) then summonChoices[id]=value end
                     end})
             end
-            for i=1,spec.count do addRarity(rarityNames[i]) end
         end
-        for _,spec in ipairs(workflows) do addWorkflow(spec) end
+        settingsGroup:Button({Title="Apply Summon Settings",Callback=function()
+            for id,value in pairs(summonChoices) do
+                controller.pending[id]={value=value,deadline=0,sent=false}
+            end
+            controller.ruleError=nil
+        end})
         local function syncRules(now)
             local settings=observed("Settings")
             if next(controller.pending)==nil then return true end
@@ -786,7 +816,9 @@ local function setup()
             local synced=syncRules(now)
             if controller.ruleError then
                 local reason=controller.ruleError; controller.ruleError=nil
-                hold(reason); return
+                lastBatch("Settings: "..tostring(reason))
+                warnOnce(reason)
+                synced=true
             end
             if not resolveUncertain(now) then return end
             if not controller.enabled or controller.hold then return end
@@ -831,12 +863,10 @@ local function setup()
                 -- A response still belongs to its original purchase if settings changed in flight.
                 if not ok then
                     session.recordFailure("Summons",result)
-                    if sent then
-                        controller.uncertain=sent
-                        hold("Summon response lost; awaiting confirmation")
-                    elseif active() then
-                        controller.nextAt=finished+3
-                        show("On | Retrying summon checks")
+                    if active() then
+                        controller.retryAt=finished+1
+                        lastBatch(sent and "Response lost; retrying" or "Summon check failed; retrying")
+                        show("On | Retry in 1s")
                     end
                 elseif result=="success" then
                     sent.settleAt=finished+0.35; sent.deadline=finished+3
@@ -847,17 +877,15 @@ local function setup()
                     lastBatch(("%d/%dx | %s | Server confirmed"):format(sent.received,sent.count,sent.banner))
                     show("On | Batch confirmed")
                 elseif result=="uncertain" then
-                    controller.uncertain=sent
-                    lastBatch(reason); hold(reason)
+                    controller.retryAt=finished+1
+                    lastBatch(tostring(reason).." | Retry in 1s")
+                    show("On | Retry in 1s")
                 elseif result=="wait" and active() then
                     controller.nextAt=finished+0.5
                     show("On | "..reason)
                 elseif result=="rejected" or result=="throttled" then
                     local delay=1
-                    if result=="throttled" then
-                        controller.interval=session.rateDelay(controller.interval)
-                        delay=controller.interval
-                    end
+                    controller.interval=0
                     controller.retryAt=finished+delay
                     lastBatch(("%dx | %s"):format(sent.count,reason))
                     show(("On | Retry in %ds"):format(delay))
@@ -875,6 +903,31 @@ local function setup()
         local Raids=Lobby:SubTab({Title="Raids",Icon="shield"})
         local card=Raids:Section({Title="Raid Selection",Side="Left"})
         local raid={enabled=false,base="marines",tier=1,selected={marines=true},tiers={1},nextAt=0,revision=0}
+        local raidMovement=Raids:Section({Title="Movement",Side="Right"})
+        local function changedRaidMovement()
+            if workspace:GetAttribute("GamemodeId")=="raid" then
+                stopFarmMovement(); farm.nextScan=0
+            end
+        end
+        raidMovement:Dropdown({Title="Farm Method",Values={"Teleport","Tween","Legit"},Default="Tween",Flag="RaidFarmMethod",Callback=function(value)
+            if table.find({"Teleport","Tween","Legit"},value) and farm.raidMovement.method~=value then
+                farm.raidMovement.method=value;changedRaidMovement()
+            end
+        end})
+        raidMovement:Slider({Title="Tween Speed",Min=20,Max=200,Step=5,Default=80,Suffix=" studs/s",Flag="RaidFarmTweenSpeed",Callback=function(value)
+            if type(value)=="number" and value==value then farm.raidMovement.tweenMaxSpeed=math.clamp(value,20,200) end
+        end})
+        raidMovement:Dropdown({Title="Farm Position",Values={"Above","Behind","Below"},Default="Behind",Flag="RaidFarmPosition",Callback=function(value)
+            if table.find({"Above","Behind","Below"},value) and farm.raidMovement.position~=value then
+                farm.raidMovement.position=value;changedRaidMovement()
+            end
+        end})
+        raidMovement:Slider({Title="Farm Distance",Min=1,Max=10,Step=1,Default=5,Suffix=" studs",Flag="RaidFarmDistance",Callback=function(value)
+            if type(value)=="number" and value==value then
+                local n=math.clamp(value,1,10)
+                if n~=farm.raidMovement.distance then farm.raidMovement.distance=n;changedRaidMovement() end
+            end
+        end})
         local function raidRules()
             if not raid.rules then raid.rules={run=require(child(config,"RaidRun")),mode=require(child(config,"RaidMode")),
                 party=require(child(sharedModules,"PartyRules")),rewards=require(child(sharedModules,"WeeklyChallengeRewards")),
@@ -897,11 +950,12 @@ local function setup()
             local allowance=data.Fusion.RaidAllowance
             if not allowance then return false,"Raid allowance unavailable" end
             local now=math.floor(workspace:GetServerTimeNow())
-            local left=r.run.allowanceLeft(peek(allowance),now)
+            local saved=r.run.savedAllowance(base,peek(allowance),data.Fusion.RaidBaseAllowances and peek(data.Fusion.RaidBaseAllowances))
+            local left=r.run.allowanceLeft(base,saved,now)
             priority.show("Allowance",left)
             -- User policy: stop automatic farming at zero wins, including progression-exempt clears.
             if left<=0 then
-                return false,"Allowance refills in "..r.party.raidWaitClock(r.run.allowanceRefillIn(now))
+                return false,"Allowance refills in "..r.party.raidWaitClock(r.run.allowanceRefillIn(base,now))
             end
             return true,(free and "Free chest ready" or (count>0 and "With key" or "No key")).." | "..tostring(left).." wins left"
         end
@@ -929,13 +983,60 @@ local function setup()
             end
             return true,resourceReason
         end
-        local names={Marines="marines",["Curse City"]="curse_city",["Fire Clan"]="fire_clan",["Ant Hive"]="ant_hive"}
+        local names={Marines="marines",["Curse City"]="curse_city",["Fire Clan"]="fire_clan",["Ant Hive"]="ant_hive",["Holiday Raid"]="christmas"}
         local function changed() raid.revision=raid.revision+1; raid.nextAt=0; raid.failed=false; raid.selectionSent=nil; raid.readySent=nil; raid.deferUntil=nil; priority.nextAt=0 end
-        card:Dropdown({Title="Raid",Values={"Marines","Fire Clan","Curse City","Ant Hive"},Multi=true,Default={"Marines"},Flag="LobbyRaidSelection",Callback=function(v)
+        card:Dropdown({Title="Raid",Values={"Marines","Fire Clan","Curse City","Ant Hive","Holiday Raid"},Multi=true,Default={"Marines"},Flag="LobbyRaidSelection",Callback=function(v)
             raid.selected={}; raid.base=nil
             for _,name in ipairs(session.selection(v)) do local id=names[name]; if id then raid.selected[id]=true; raid.base=raid.base or id end end
             changed()
         end})
+        local raidPriority=Raids:Section({Title="Raid Priority",Side="Left"})
+        local raidDefaults={"Marines Raid","Fire Clan Raid","Curse City Raid","Ant Hive Raid","Holiday Raid"}
+        local raidRows={}
+        local function normalizeRaidOrder(value)
+            local out,seen={},{}
+            if type(value)=="table" then
+                for _,name in ipairs(value) do
+                    if type(name)=="string" and priority.raidIds[name] and not seen[name] then
+                        seen[name]=true; out[#out+1]=name
+                    end
+                end
+            end
+            for _,name in ipairs(raidDefaults) do
+                if not seen[name] then seen[name]=true; out[#out+1]=name end
+            end
+            return out
+        end
+        local function refreshRaidPriority()
+            for i,name in ipairs(priority.groups.Raids) do
+                local row=raidRows[i]
+                if row then pcall(function() row:SetTitle(tostring(i)..". "..name) end) end
+            end
+        end
+        local function applyRaidOrder(order)
+            priority.groups.Raids=normalizeRaidOrder(order)
+            changed()
+            refreshRaidPriority()
+        end
+        raidPriority:Label({Text="First selected, available raid wins. Tap a row to move it up; tap the first row to move it down."})
+        for i,name in ipairs(raidDefaults) do
+            local index=i
+            raidRows[i]=raidPriority:Button({Title=tostring(i)..". "..name,Style="Ghost",
+                Icon=i==1 and "arrow-down" or "arrow-up",Callback=function()
+                    local order=normalizeRaidOrder(priority.groups.Raids)
+                    local other=index==1 and 2 or index-1
+                    order[index],order[other]=order[other],order[index]
+                    applyRaidOrder(order); Window.Config:Touch()
+                end})
+        end
+        raidPriority:Button({Title="Reset Raid Priority",Style="Ghost",Callback=function()
+            applyRaidOrder(raidDefaults); Window.Config:Touch()
+        end})
+        Window.Config:Register("LobbyRaidPriorityOrder",{
+            Save=function() return normalizeRaidOrder(priority.groups.Raids) end,
+            Load=function(_,value) applyRaidOrder(value) end,
+        })
+        refreshRaidPriority()
         -- Match ChallengeSummary.list: unlocked numbered tiers plus the next preview,
         -- retaining the original minimum of three. The server's PartyRules still gates entry.
         local function tierNumber(v)
@@ -1728,14 +1829,18 @@ local function setup()
                     {"Auto Abilities","auto_abilities",true},{"Team Slot","gold_team_slot",true},{"Team Slot II","gold_team_slot_2",true},
                     {"Summon Size I","summon_size_1",true},{"Summon Size II","summon_size_2",true},
                     {"Summon Size III","summon_size_3",true},{"Summon Size IV","summon_size_4",true},
-                    {"Summon Size V","summon_size_5",true},{"Summon Size VI","summon_size_6",true}} },
+                    {"Summon Size V","summon_size_5",true},{"Summon Size VI","summon_size_6",true},{"Summon Size VII","summon_size_7",true},{"Summon Size VIII","summon_size_8",true}} },
             { id="ShardMerchant", title="Shard Merchant", side="Right", itemsFlag="LobbyShardMerchantItems", toggleFlag="LobbyAutoBuyShardMerchant",
                 entries={{"Gems","gems"},{"Luck Booster","luck_booster"},{"Super Luck Booster","super_luck_booster"},{"Trait Tokens","trait_tokens"}} },
             { id="RaidMerchant", title="Raid Merchant", side="Left", itemsFlag="LobbyRaidMerchantItems", toggleFlag="LobbyAutoBuyRaidMerchant",
                 entries={{"Trait Tokens","trait_tokens"},{"Cosmic Fruit","secret_fruit"},{"Luck Booster","luck_booster"},{"Shiny Token","shiny_token"},
                     {"Summon Size I","summon_size_1",true},{"Summon Size II","summon_size_2",true}} },
             { id="TowerMerchant", title="Tower Merchant", side="Right", itemsFlag="LobbyTowerMerchantItems",toggleFlag="LobbyAutoBuyTowerMerchant",
-                entries={{"Stat Reroll","stat_reroll"},{"Stat Lock","stat_lock"},{"Gold Booster","gold_booster"},{"XP Booster","xp_booster"},{"Damage Booster","damage_booster"}} },
+                entries={{"Stat Reroll","stat_reroll"},{"Stat Lock","stat_lock"},{"Gold Booster","gold_booster"},{"XP Booster","xp_booster"},{"Damage Booster","damage_booster"},{"Defense Booster","defense_booster"},{"Mythic Essence","mythic_essence"},{"Cosmic Essence","secret_essence"}} },
+            { id="CandyCaneMerchant", title="Candy Cane Merchant", side="Left", itemsFlag="WinterCandyMerchantItems", toggleFlag="WinterAutoBuyCandyMerchant",
+                entries={{"Holiday Trait Tokens","holiday_trait_tokens"},{"Challenge Key","challenge_key"},{"Stat Reroll","stat_reroll"},{"Stat Lock","stat_lock"},{"Luck Booster","luck_booster"}} },
+            { id="DefenseMerchant", title="Defense Merchant", side="Right", itemsFlag="WinterDefenseMerchantItems", toggleFlag="WinterAutoBuyDefenseMerchant",
+                entries={{"Luck Booster","luck_booster"},{"Trait Tokens","trait_tokens"}} },
         }
         local buyer={nextAt=0,nextWatch=0,cursor=0,offers={untilAt=0},repairs={untilAt=0}}
         local function merchantNotice(shop,message)
@@ -1749,14 +1854,19 @@ local function setup()
             local section=Merchants:Section({Title=shop.title,Side=shop.side})
             shop.statusLabel=section:Label({Text="Status",Value="Off"})
             shop.resultLabel=section:Label({Text="Last response",Value="None"})
-            local names,valid={},{}
-            for _,entry in ipairs(shop.entries) do names[#names+1]=entry[1]; valid[entry[1]]=true end
-            section:Dropdown({Title=shop.title.." Items",Values=names,Multi=true,Default={},Flag=shop.itemsFlag,Callback=function(values)
+            local names={}
+            shop.valid={}; shop.savedLabels={}
+            for _,entry in ipairs(shop.entries) do
+                names[#names+1]=entry[1]; shop.valid[entry[1]]=true
+                shop.savedLabels[(entry[3] and "upgrade:" or "offer:")..entry[2]]=entry[1]
+            end
+            shop.dropdown=section:Dropdown({Title=shop.title.." Items",Values=names,Multi=true,Default={},Flag=shop.itemsFlag,Callback=function(values)
+                if shop.refreshing then return end
                 local selected={}
                 if type(values)=="table" then
                     for k,v in pairs(values) do
                         local name=v==true and k or v
-                        if valid[name] then selected[name]=true end
+                        if shop.valid[name] then selected[name]=true end
                     end
                 end
                 shop.selected=selected
@@ -1784,6 +1894,68 @@ local function setup()
                     context=require(child(services,"ClientQuestContext")),quests=require(child(config,"Quests"))}
             end
             return buyer.dependencies
+        end
+        -- Use the same listing helpers as the native merchant UI, not a stale fixed catalog.
+        local function refreshMerchantStock(now)
+            if now<(buyer.nextStock or 0) or peek(data.Status)~="ready" then return end
+            buyer.nextStock=now+1
+            local repaired,cleared=merchantObserved("Repaired"),merchantObserved("ClearedBosses")
+            if type(repaired)~="table" or type(cleared)~="table" then return end
+            local dep=merchantDependencies()
+            if not dep.items then dep.items=require(child(sharedModules,"ItemDefs")) end
+            for _,shop in ipairs(shops) do
+                local ok,err=pcall(function()
+                    local native=dep.catalog.get(shop.id)
+                    if not native or type(native.offers)~="table" then return end
+                    local rows,seen,usedLabels={}, {}, {}
+                    local function add(id,upgrade,fallback)
+                        if type(id)~="string" then return end
+                        local key=(upgrade and "upgrade:" or "offer:")..id
+                        if seen[key] then return end
+                        seen[key]=true
+                        local title=shop.savedLabels[key] or fallback or id
+                        if usedLabels[title] then title=title.." ["..id.."]" end
+                        usedLabels[title]=true
+                        rows[#rows+1]={title,id,upgrade}
+                    end
+                    for _,index in ipairs(dep.catalog.listedOffers(native.offers,cleared)) do
+                        local offer=native.offers[index]
+                        if offer then
+                            local okItem,item=pcall(dep.items.get,offer.itemId)
+                            add(offer.itemId,false,okItem and type(item)=="table" and item.displayName or offer.itemId)
+                        end
+                    end
+                    local upgrades=dep.repairs.forMerchant(shop.id)
+                    for _,upgrade in ipairs(dep.repairRules.listed(repaired,cleared,upgrades)) do
+                        if not dep.repairRules.isRepaired(repaired,upgrade.id) and not shop.completedUpgrades[upgrade.id] then
+                            add(upgrade.id,true,upgrade.label)
+                        end
+                    end
+                    local names,valid,signature={}, {},{}
+                    for i,row in ipairs(rows) do
+                        names[i]=row[1]; valid[row[1]]=true
+                        signature[i]=row[1].."\0"..row[2].."\0"..tostring(row[3])
+                    end
+                    local sig=table.concat(signature,"\n")
+                    if sig==shop.stockSignature then return end
+                    local keep,selected={},{}
+                    for _,name in ipairs(names) do
+                        if shop.selected[name] then keep[#keep+1]=name; selected[name]=true end
+                    end
+                    shop.refreshing=true
+                    local refreshed,why=pcall(function()
+                        shop.dropdown:Refresh(names,true)
+                        shop.dropdown:Set(keep)
+                    end)
+                    shop.refreshing=false
+                    if not refreshed then error(why) end
+                    shop.entries=rows; shop.valid=valid; shop.selected=selected; shop.stockSignature=sig
+                    shop.cursor=0; shop.generation+=1; shop.waiting=nil
+                    table.clear(shop.served)
+                    buyer.nextAt=0; buyer.nextWatch=0
+                end)
+                if not ok then session.recordFailure(shop.title.." stock",err,now) end
+            end
         end
         local function purchaseConfirmed(p,now)
             local items=merchantObserved("Items")
@@ -2012,24 +2184,22 @@ local function setup()
                 or session.isRateLimit(reason) or session.isRateLimit(accepted) then
                 local message=tostring(reason or (type(accepted)=="string" and accepted) or (type(accepted)=="table" and (accepted.reason or accepted.message)) or "Server declined purchase")
                 shop.lastResult=plan.label.." | "..message
-                if session.isRateLimit(message) then
-                    gate.interval=session.rateDelay(gate.interval)
-                    gate.untilAt=now+gate.interval
-                else
-                    local delay=math.max(5,session.rateDelay(shop.rejectDelay[plan.name]))
-                    shop.rejectDelay[plan.name]=delay
-                    shop.rejected[plan.name]=now+delay
-                end
+                gate.interval=0; gate.untilAt=0
+                shop.rejectDelay[plan.name]=1
+                shop.rejected[plan.name]=now+1
                 if shop.notices[plan.name]~=message then
                     shop.notices[plan.name]=message
                     merchantNotice(shop,shop.lastResult)
                 end
             else
-                holdOffer(shop,plan,"Response unclear, checking inventory")
+                shop.rejected[plan.name]=now+1
+                shop.lastResult=plan.label.." | Response unclear; retrying in 1s"
             end
         end
         merchantStep=function(now)
             if not session.alive then return end
+            local stockOK,stockErr=pcall(refreshMerchantStock,now)
+            if not stockOK then session.recordFailure("Merchant stock",stockErr,now) end
             updateMerchantWatch(now)
             if now<buyer.nextAt or peek(data.Status)~="ready" then return end
             buyer.nextAt=now+0.25
@@ -2069,9 +2239,10 @@ local function setup()
                 if dispatched then buyer.nextAt=math.max(buyer.nextAt,os.clock()+0.25) end
                 if not ok then
                     if dispatched then
-                        holdOffer(shop,dispatched,"Response lost, checking inventory")
+                        shop.rejected[dispatched.name]=os.clock()+1
+                        shop.lastResult=dispatched.label.." | Response lost; retrying in 1s"
                     else
-                        shop.retryAt=os.clock()+5
+                        shop.retryAt=os.clock()+1
                         shop.lastResult=tostring(err)
                         if shop.lastError~=shop.lastResult then merchantNotice(shop,shop.lastResult) end
                         shop.lastError=shop.lastResult
@@ -2087,6 +2258,22 @@ local function setup()
             Tooltip="Collects eligible overworld chests before returning to farming. Raid chests use their own toggle.",Callback=function(on)
                 farm.dropped.enabled=on==true; farm.dropped.nextAt=0
                 if not farm.dropped.enabled then farm.droppedBusy=false; farm.dropped.pending=nil; farm.dropped.graceUntil=nil end
+            end})
+        local giftStatus=rewards:Label({Text="Auto Gifts Status",Value="Off"})
+        session.giftStatus=function(value)
+            if session.giftStatusLast~=value then
+                if pcall(giftStatus.SetValue,giftStatus,value) then session.giftStatusLast=value end
+            end
+        end
+        rewards:Toggle({Title="Auto Gifts",Flag="MiscAutoGifts",Default=false,
+            Tooltip="Searches unlocked overworlds for gifts, then returns to the starting world.",
+            Callback=function(on)
+                session.giftEnabled=on==true
+                session.giftAvailable=false
+                session.giftNextScan=0
+                if on then session.giftSweepDue=0 else session.giftCancel=true end
+                farm.nextScan=0
+                session.giftStatus(on and "Waiting for gifts" or "Off")
             end})
         local QuestsTab = Misc:SubTab({Title="Quests", Icon="scroll-text"})
         local PriorityTab=Misc:SubTab({Title="Priority",Icon="list-ordered"})
@@ -2181,7 +2368,7 @@ local function setup()
             quest.catalog=catalog
             for _,line in pairs(catalog.getAllLines()) do
                 for i,id in ipairs(line.quests) do
-                    local def=catalog.getQuest(id)
+                    local def=not line.daily and not line.weekly and line.defaultGiver and catalog.getQuest(id) or nil
                     if def then
                         local label=string.format("%s | %s",tostring(line.displayName),tostring(def.displayName))
                         options[#options+1]={Title=label,Value=id,Line=line.id,Order=i,Description=string.format("Step %d/%d | %s",i,#line.quests,tostring(def.description or ""))}
@@ -2195,9 +2382,13 @@ local function setup()
             if quest.active or quest.combat then resetFarm() end
             quest.active=false; quest.combat=false; quest.objective=nil; quest.route=nil; quest.stageActivity=nil
         end
+        local validNpcQuests={}
+        for _,row in ipairs(options) do validNpcQuests[row.Value]=true end
         local questDropdown=selectCard:Dropdown({Title="Quest",Flag="MiscQuestSelected",Values=options,Multi=true,Default={},Search=true,AllowNone=true,
             Callback=function(value)
-                quest.selections=session.selection(value); quest.selected=quest.selections[1]; changed()
+                local selected={}
+                for _,id in ipairs(session.selection(value)) do if validNpcQuests[id] then selected[#selected+1]=id end end
+                quest.selections=selected; quest.selected=selected[1]; changed()
             end})
         -- Only server-confirmed hand-ins count as completed. Keep IDs stable across title refreshes.
         local lastCompletionSignature, nextCompletionRefresh
@@ -2245,6 +2436,7 @@ local function setup()
             { title = "Auto Claim Champion Pass Rewards", flag = "MiscAutoClaimChampionPass", remote = "ClaimAllSeasonPass" },
             { title = "Auto Claim Index", flag = "MiscAutoClaimIndex", remote = "ClaimAllDiscoveries", acceptTruthy=true },
             { title = "Auto Claim Weekly Quests", flag = "MiscAutoClaimWeeklyQuests", remote = "ClaimQuest", individual = true },
+            { title = "Auto Claim Holiday Calendar", flag = "WinterAutoClaimCalendar", remote = "OpenAdventGift" },
         }
         local function observed(name)
             local value = data.Fusion[name]
@@ -2324,6 +2516,14 @@ local function setup()
                 end
             end
         end
+        jobs[6].prepare = function()
+            local calendar=require(child(services,"ClientAdventCalendarState"))
+            return function()
+                if peek(calendar.GiftReady) ~= true then return nil end
+                local view=peek(calendar.View)
+                return type(view)=="table" and tostring(view.opened or 0) or nil
+            end
+        end
         local activeJob, nextPoll, cursor = nil, 0, 0
         local function addToggle(job)
             job.enabled, job.generation, job.nextAt = false, 0, 0
@@ -2352,7 +2552,7 @@ local function setup()
                 job.lastNotice = nil
                 job.nextAt=0
             else
-                job.nextAt = os.clock() + 30
+                job.nextAt = os.clock() + 1
                 local message = tostring(reason or "Reward not available")
                 if job.lastNotice ~= message and session.alive and job.enabled and job.generation == generation then
                     job.lastNotice = message
@@ -2373,7 +2573,7 @@ local function setup()
                         local ok, err = pcall(runJob, job, generation)
                         if not ok and session.alive and job.enabled and job.generation == generation then
                             -- Recheck native eligibility after a bounded cooldown; never disable the toggle.
-                            job.nextAt=os.clock()+30
+                            job.nextAt=os.clock()+1
                             session.recordFailure(job.title,err)
                         end
                         activeJob = nil; nextPoll=0
@@ -2390,8 +2590,10 @@ local function setup()
         local evolveCard = Upgrades:Section({Title="Evolution", Side="Right"})
         local ascendCard = Upgrades:Section({Title="Ascension", Side="Right"})
         local statCard = Upgrades:Section({Title="Stat Reroll",Side="Left"})
+        local extractCard = Upgrades:Section({Title="Extractor",Side="Right"})
         local U = {stats={enabled=false,grade="S",wanted={strength=true,spirit=true,vitality=true},revision=0},trait={enabled=false,slots={"1"},wanted={},revision=0}, evolve={enabled=false,revision=0},
             ascend={enabled=false,autoFill=true,mode="Selected Champion",rarities={},revision=0},
+            extract={enabled=false,collect=false,revision=0,rarities={},shinyMode="Non-Shiny"},
             nextAt=0, nextUI=0, cursor=0, busy=false, stepping=false, pending=nil, deps={}, labels={}, watchers={}, lists={}}
         local function obs(name)
             local v=data.Fusion[name]; if v~=nil then return peek(v) end
@@ -2464,7 +2666,7 @@ local function setup()
                             level=ok and type(level)=="number" and math.floor(level) or nil
                             local name=champName(c)
                             local title=(active[uid] and "[Equipped] " or "")..name.." (Lvl "..tostring(level or "?")..")"..(c.shiny and " [Shiny]" or "")
-                            row={Title=title,Value=uid,Description="ID: "..uid,sortName=name,sortLevel=level or 0,equipped=active[uid]==true}
+                            row={Title=title,Value=uid,sortName=name,sortLevel=level or 0,equipped=active[uid]==true}
                             cache[uid]=row
                         end
                         rows[#rows+1]=row
@@ -2473,8 +2675,8 @@ local function setup()
             end
             table.sort(rows,function(a,b)
                 if a.equipped~=b.equipped then return a.equipped end
-                if a.sortName~=b.sortName then return a.sortName<b.sortName end
                 if a.sortLevel~=b.sortLevel then return a.sortLevel>b.sortLevel end
+                if a.sortName~=b.sortName then return a.sortName<b.sortName end
                 return a.Value<b.Value
             end)
             return rows
@@ -2522,12 +2724,107 @@ local function setup()
             end
         end
         local function traitList()
-            local defs=dep("TraitDefs"); local names, ids={},{}
+            local defs=dep("TraitDefs"); local rows,ids={},{}
+            local order={Rare=1,Epic=2,Legendary=3,Mythic=4,Secret=5}
             for _,id in ipairs(defs.ids()) do
                 local d=defs.get(id)
-                if not d.retired then local name=tostring(d.displayName); names[#names+1]=name; ids[name]=id end
+                if not d.retired then
+                    local name=tostring(d.displayName); local rarity=d.rarity=="Secret" and "Cosmic" or tostring(d.rarity)
+                    rows[#rows+1]={Title="["..rarity.."] "..name,Value=name,sortRank=order[d.rarity] or 99,sortName=name}
+                    ids[name]=id
+                end
             end
-            table.sort(names); return names,ids
+            table.sort(rows,function(a,b)
+                if a.sortRank~=b.sortRank then return a.sortRank<b.sortRank end
+                return a.sortName<b.sortName
+            end)
+            return rows,ids
+        end
+        extractCard:Dropdown({Title="Rarity",Values={"Mythic","Cosmic"},Multi=true,AllowNone=true,Default={},Flag="WinterExtractRarities",
+            Callback=function(v)
+                U.extract.rarities=selectedMap(session.selection(v))
+                U.extract.revision+=1; U.extract.nextAt=0
+            end})
+        extractCard:Dropdown({Title="Shiny Status",Values={"Non-Shiny","Shiny","Both"},Default="Non-Shiny",Flag="WinterExtractShinyMode",
+            Callback=function(v)
+                if v=="Non-Shiny" or v=="Shiny" or v=="Both" then
+                    U.extract.shinyMode=v; U.extract.revision+=1; U.extract.nextAt=0
+                end
+            end})
+        watch(extractCard,"Extractor status","extractStatus")
+        extractCard:Toggle({Title="Auto Collect Essence",Flag="WinterExtractCollect",Default=false,Callback=function(v)
+            U.extract.collect=v==true; U.extract.nextAt=0; U.extract.blocked=false
+        end})
+        extractCard:Toggle({Title="Auto Extract",Flag="WinterExtractStart",Default=false,
+            Tooltip="Consumes eligible champions matching the chosen rarity and shiny status.",
+            Callback=function(v) U.extract.enabled=v==true; U.extract.revision+=1; U.extract.nextAt=0; U.extract.blocked=false end})
+        function session.extractStep(now)
+            local x=U.extract
+            if not session.alive or x.busy or now<(x.nextAt or 0) or peek(data.Status)~="ready" then return end
+            if not x.enabled and not x.collect then show("extractStatus","Off"); return end
+            local champions,active,equipped=obs("Champions"),obs("Extracting"),obs("EquippedChampions")
+            if type(champions)~="table" or type(active)~="table" or type(equipped)~="table" then show("extractStatus","Waiting for data"); return end
+            local rules=dep("ExtractorRules")
+            if x.pending then
+                local confirmed=x.pending.op=="start" and active[x.pending.uid]~=nil
+                    or x.pending.op=="collect" and active[x.pending.uid]==nil
+                if confirmed then x.pending=nil
+                elseif now>=x.pending.deadline then
+                    x.pending=nil; x.nextAt=now+1
+                    show("extractStatus","Inventory not confirmed; retrying")
+                    return
+                else show("extractStatus","Waiting for inventory confirmation"); return end
+            end
+            if x.blocked then return end
+            local uid,op
+            for id,entry in pairs(active) do
+                if x.collect and rules.isReady(entry,workspace:GetServerTimeNow()) then uid,op=id,"collect" end
+                if not op then show("extractStatus","Extracting"); return end
+                break
+            end
+            if not op and x.enabled then
+                local ids={}
+                for id,c in pairs(champions) do
+                    if type(id)=="string" and type(c)=="table" and type(c.id)=="string" then
+                        local ok,def=pcall(characterDefs.get,c.id)
+                        local rarity=ok and def and def.rarity
+                        if rarity=="Secret" then rarity="Cosmic" end
+                        local shiny=c.shiny==true
+                        local matches=(x.shinyMode=="Both" or (x.shinyMode=="Shiny" and shiny)
+                            or (x.shinyMode=="Non-Shiny" and not shiny))
+                        if x.rarities[rarity] and matches then ids[#ids+1]=id end
+                    end
+                end
+                table.sort(ids)
+                for _,id in ipairs(ids) do
+                    local blocked=rules.startBlock(champions,active,id,function(target) return table.find(equipped,target)~=nil end)
+                    if not blocked then uid,op=id,"start"; break end
+                end
+            end
+            if not op then show("extractStatus",x.enabled and (next(x.rarities) and "No eligible matching champions" or "Select rarity") or "Waiting for extraction"); x.nextAt=now+1; return end
+            x.busy=true; x.nextAt=now+10
+            local revision=x.revision
+            task.spawn(function()
+                if not session.alive or (op=="start" and (not x.enabled or x.revision~=revision))
+                    or (op=="collect" and not x.collect) then x.busy=false; return end
+                local ok,result=pcall(function()
+                    if op=="collect" then return network.CollectExtraction:InvokeServer(uid) end
+                    return network.StartExtraction:InvokeServer(uid)
+                end)
+                x.busy=false
+                if not session.alive then return end
+                if ok and type(result)=="table" and result.success==true then
+                    show("extractStatus",op=="start" and "Extraction started" or "Essence collected")
+                    x.pending={op=op,uid=uid,deadline=os.clock()+15}
+                    x.nextAt=os.clock()+1
+                elseif ok and type(result)=="table" and result.success==false then
+                    show("extractStatus","Server declined; retrying in 1s")
+                    x.nextAt=os.clock()+1
+                else
+                    show("extractStatus","Response uncertain; retrying in 1s")
+                    x.nextAt=os.clock()+1
+                end
+            end)
         end
         registerList(statCard,"stats","LobbyStatChampion","Champion")
         statCard:Dropdown({Title="Target Grade",Values={"B","A","S","SS","SSS"},Default="S",Flag="LobbyStatGrade",Callback=function(v)
@@ -2540,6 +2837,12 @@ local function setup()
         toggle(statCard,"Auto Roll Stats","LobbyAutoRollStats",U.stats)
         local traitNames,traitIDs={},{}
         do local ok,names,ids=pcall(traitList); if ok then traitNames,traitIDs=names,ids end end
+        U.trait.pool="normal"
+        traitCard:Dropdown({Title="Trait Pool",Values={"Normal","Holiday"},Default="Normal",Flag="WinterTraitPool",
+            Callback=function(v)
+                U.trait.pool=v=="Holiday" and "holiday" or "normal"
+                change(U.trait)
+            end})
         registerList(traitCard,"trait","LobbyTraitChampion","Champion")
         traitCard:Dropdown({Title="Trait Slot",Values={"1","2"},Multi=true,Default={"1"},Flag="LobbyTraitSlot",Callback=function(v)
             U.trait.slots={}; for _,slot in ipairs(session.selection(v)) do if slot=="1" or slot=="2" then U.trait.slots[#U.trait.slots+1]=slot end end
@@ -2562,6 +2865,9 @@ local function setup()
             U.ascend.rarities=selectedMap(v); change(U.ascend)
         end})
         ascendCard:Toggle({Title="Auto Fill",Default=true,Flag="LobbyAscendAutoFill",Callback=function(v) U.ascend.autoFill=v==true; change(U.ascend) end})
+        ascendCard:Toggle({Title="Use Essence for Ascension",Flag="WinterAscendEssence",Default=false,
+            Tooltip="Uses essence only when enabled and copies do not fill the star requirement.",
+            Callback=function(v) U.ascend.useEssence=v==true; change(U.ascend) end})
         watch(ascendCard,"Copies / required value","ascendCopies"); watch(ascendCard,"Status","ascendStatus")
         toggle(ascendCard,"Auto Ascend","LobbyAutoAscend",U.ascend)
         traitCard:Button({Title="Refresh Champions & Traits",Callback=function()
@@ -2592,7 +2898,8 @@ local function setup()
         end
         local function traitOne(s,report,uid,slot)
             local j=U.trait; local defs=dep("TraitDefs")
-            local tokens=s.items[defs.REROLL_CURRENCY] or 0
+            local pool=j.pool or "normal"; local currency=defs.REROLL_CURRENCIES[pool]
+            local tokens=s.items[currency] or 0
             if report then show("traitTokens",tokens) end
             if not uid then if report then show("traitCurrent","Select champion") end; return nil,"Select champion" end
             local c=s.champions[uid]; local current=(c.traits or {})[slot]
@@ -2604,13 +2911,13 @@ local function setup()
             for name in pairs(j.wanted) do local id=traitIDs[name]; if id then wanted[id]=true end end
             if current and wanted[current] then return nil,"Desired trait obtained" end
             local eligible=false
-            for id in pairs(wanted) do if not other[id] and defs.meetsRequirements(id,c) then eligible=true; break end end
+            for id in pairs(wanted) do if not other[id] and defs.rollsIn(id,pool) and defs.meetsRequirements(id,c) then eligible=true; break end end
             if not eligible then return nil,"Select an eligible desired trait" end
             -- Our scheduler uses the ordinary individual reroll; no native auto-reroll feature gate.
             if tokens<defs.REROLL_COST then return nil,"Not enough trait tokens" end
             -- Explicit desired-trait selection controls stopping, regardless of the current rarity.
             -- Unselected Mythic/Cosmic traits may be replaced; server eligibility still applies.
-            return {kind="trait",uid=uid,slot=slot,current=current,tokens=tokens,currency=defs.REROLL_CURRENCY,wanted=wanted},"Ready"
+            return {kind="trait",uid=uid,slot=slot,current=current,tokens=tokens,currency=currency,pool=pool,wanted=wanted},"Ready"
         end
         local function evolveOne(s,report,uid)
             if not uid then if report then show("evolveTarget","Select champion");show("evolveReq","—") end; return nil,"Select champion" end
@@ -2633,14 +2940,33 @@ local function setup()
             -- Also reserve champions selected in the other upgrade workflows.
             local _,traitUIDs=selectedUIDs(U.trait.selected,s.champions); local _,evolveUIDs=selectedUIDs(U.evolve.selected,s.champions)
             local _,statUIDs=selectedUIDs(U.stats.selected,s.champions); local _,ascendUIDs=selectedUIDs(U.ascend.selected,s.champions)
-            local function blocked(donor) return protected(donor) or traitUIDs[donor] or evolveUIDs[donor] or statUIDs[donor] or ascendUIDs[donor] end
-            local donors,owned=rules.autoFill(s.champions,uid,blocked,{})
+            local function blocked(donor)
+                local copy=s.champions[donor]
+                if not copy or copy.id~=c.id then return true end
+                local levels=dep("LevelConfig",config)
+                local okTarget,targetLevel=pcall(function() return levels.resolve(c).level end)
+                local okCopy,copyLevel=pcall(function() return levels.resolve(copy).level end)
+                if not okTarget or not okCopy or type(targetLevel)~="number" or type(copyLevel)~="number" then return true end
+                if copyLevel>targetLevel or (copyLevel==targetLevel and (copy.stars or 0)>(c.stars or 0)) then return true end
+                return protected(donor) or traitUIDs[donor] or evolveUIDs[donor] or statUIDs[donor] or ascendUIDs[donor]
+            end
+            local essenceCopies,essenceBalance,essenceBudget=0,0,0
+            if U.ascend.useEssence then
+                local extractor=dep("ExtractorConfig",config)
+                local item=extractor.getEssenceItem(c.id)
+                essenceBalance=item and (s.items[item] or 0) or 0
+                essenceBudget=math.floor(essenceBalance/extractor.ESSENCE_PER_COPY)
+            end
+            local donors,owned=rules.autoFill(s.champions,uid,blocked,{},essenceBudget)
             local need=cfg.getStarUpCost(c.id,c.stars); local value=0
             for _,id in ipairs(donors) do value=value+cfg.getStarWorth(c.id,s.champions[id].stars) end
-            local info=string.format("%d/%d value (%d copies, %d eligible)",value,need,#donors,owned or 0)
-            local plan,why=rules.planStarUp(s.champions,uid,donors,blocked)
+            if U.ascend.useEssence then
+                essenceCopies=rules.essenceFill(s.champions,uid,donors,essenceBalance)
+            end
+            local info=string.format("%d/%d value (%d copies + %d essence copies, %d eligible)",value+essenceCopies,need,#donors,essenceCopies,owned or 0)
+            local plan,why=rules.planStarUp(s.champions,uid,donors,blocked,essenceCopies,essenceBalance)
             if not plan then return nil,why or "Insufficient copies",info end
-            return {kind="ascend",uid=uid,donors=donors,stars=plan.stars},"Ready",info
+            return {kind="ascend",uid=uid,donors=donors,essenceCopies=essenceCopies,stars=plan.stars},"Ready",info
         end
         local function ascendPlan(s,report)
             local j=U.ascend
@@ -2655,18 +2981,32 @@ local function setup()
                 if report then show("ascendCopies",#ids.." selected") end
                 return nil,reason or "Select champions"
             end
-            local ids={}
+            -- One canonical target per exact champion: highest level, then stars.
+            -- A max-star best copy still protects the rest from fusing into weaker copies.
+            local bestById,levels={},{}
+            local levelConfig=dep("LevelConfig",config)
             for uid,c in pairs(s.champions) do
-                local r=characterDefs.get(c.id).rarity; if r=="Secret" then r="Cosmic" end
-                if j.rarities[r] then ids[#ids+1]=uid end
+                if type(uid)=="string" and type(c)=="table" and type(c.id)=="string" then
+                    local r=characterDefs.get(c.id).rarity; if r=="Secret" then r="Cosmic" end
+                    local ok,l=pcall(function() return levelConfig.resolve(c).level end)
+                    if j.rarities[r] and ok and type(l)=="number" then
+                        levels[uid]=l
+                        local old=bestById[c.id]; local previous=old and s.champions[old]
+                        local better=not old or l>levels[old]
+                            or (l==levels[old] and (c.stars or 0)>(previous.stars or 0))
+                            or (l==levels[old] and (c.stars or 0)==(previous.stars or 0)
+                                and table.find(s.equipped,uid)~=nil and table.find(s.equipped,old)==nil)
+                            or (l==levels[old] and (c.stars or 0)==(previous.stars or 0)
+                                and (table.find(s.equipped,uid)~=nil)==(table.find(s.equipped,old)~=nil) and uid<old)
+                        if better then bestById[c.id]=uid end
+                    end
+                end
             end
+            local ids={}
+            for _,uid in pairs(bestById) do ids[#ids+1]=uid end
             table.sort(ids,function(a,b)
-                local x,y=s.champions[a],s.champions[b]
-                local xe,ye=table.find(s.equipped,a)~=nil,table.find(s.equipped,b)~=nil
-                if xe~=ye then return xe end
-                if (x.shiny==true)~=(y.shiny==true) then return x.shiny==true end
-                if (x.stars or 0)~=(y.stars or 0) then return (x.stars or 0)>(y.stars or 0) end
-                if (x.total_xp or 0)~=(y.total_xp or 0) then return (x.total_xp or 0)>(y.total_xp or 0) end
+                if levels[a]~=levels[b] then return levels[a]>levels[b] end
+                if (s.champions[a].stars or 0)~=(s.champions[b].stars or 0) then return (s.champions[a].stars or 0)>(s.champions[b].stars or 0) end
                 return a<b
             end)
             for _,uid in ipairs(ids) do
@@ -2726,7 +3066,9 @@ local function setup()
         local function statPlan(s,report) return multiPlan(U.stats,statOne,s,report) end
         local planners={traitPlan,evolvePlan,ascendPlan,statPlan}; local kinds={"trait","evolve","ascend","stats"}
         local function pause(kind,reason)
-            local j=U[kind]; j.block=tostring(reason); notice("Upgrades",kind..": "..j.block)
+            local j=U[kind]
+            j.block=nil; j.retryReason=tostring(reason); j.retryAt=os.clock()+1; U.nextUI=0
+            if j.lastNotice~=j.retryReason then j.lastNotice=j.retryReason; notice("Upgrades",kind..": "..j.retryReason) end
         end
         local function confirmed(p,s)
             local c=s.champions[p.uid]
@@ -2751,24 +3093,21 @@ local function setup()
             task.spawn(function()
                 if not session.alive or not job.enabled or job.revision~=revision then U.busy=false; return end
                 local ok,res=pcall(function()
-                    if p.kind=="trait" then return network.RerollChampionTrait:InvokeServer(p.uid,p.slot)
+                    if p.kind=="trait" then return network.RerollChampionTrait:InvokeServer(p.uid,p.slot,p.pool)
                     elseif p.kind=="evolve" then return network.EvolveChampion:InvokeServer(p.uid)
                     elseif p.kind=="stats" then return network.RerollChampionStats:InvokeServer(p.uid,p.locks)
-                    else return network.FuseChampion:InvokeServer(p.uid,p.donors) end
+                    else return network.FuseChampion:InvokeServer(p.uid,p.donors,p.essenceCopies or 0) end
                 end)
                 U.busy=false
                 if not session.alive then return end
                 if not ok or type(res)~="table" or res.success~=true or (p.kind=="trait" and type(res.traitId)~="string") or (p.kind=="stats" and type(res.statRolls)~="table") then
                     if job.revision==revision then
                         local reason=ok and (type(res)=="table" and res.reason or "Request not confirmed") or res
-                        if ok and type(res)=="table" and res.success==false then
-                            if session.isRateLimit(reason) then
-                                job.interval=session.rateDelay(job.interval)
-                                job.retryAt=os.clock()+job.interval
-                            else job.retryAt=os.clock()+30 end
-                            job.retryReason=tostring(reason)
-                            U.nextUI=0
-                        else pause(p.kind,reason) end
+                        job.block=nil
+                        job.interval=0
+                        job.retryAt=os.clock()+1
+                        job.retryReason=tostring(reason or "Request not confirmed")
+                        U.nextUI=0
                     end
                     return
                 end
@@ -2804,7 +3143,7 @@ local function setup()
             if U.pending then
                 local p=U.pending
                 if confirmed(p,s) then U.pending=nil; U.nextAt=0
-                elseif now>=p.deadline then U.pending=nil; if U[p.kind].revision==p.revision then pause(p.kind,"Inventory update not confirmed; stopped") end
+                elseif now>=p.deadline then U.pending=nil; if U[p.kind].revision==p.revision then pause(p.kind,"Inventory update not confirmed; retrying") end
                 else return end
             end
             if now<U.nextAt then return end
@@ -3066,12 +3405,51 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 clearRecovery()
             end
         end
+        -- The user's other hub detects a persistent Roblox code-277 prompt.
+        -- Keep this game's destination and existing retry controller.
+        local function persistent277Prompt()
+            local ok,found=pcall(function()
+                local core=game:GetService("CoreGui")
+                for _,node in ipairs(core:GetDescendants()) do
+                    if node.Name=="ErrorPrompt" then
+                        local visible=true
+                        local parent=node
+                        while parent and parent~=core do
+                            if parent:IsA("GuiObject") and not parent.Visible then visible=false; break end
+                            if parent:IsA("ScreenGui") and not parent.Enabled then visible=false; break end
+                            parent=parent.Parent
+                        end
+                        if visible and parent==core then
+                            local words={}
+                            for _,item in ipairs(node:GetDescendants()) do
+                                if (item:IsA("TextLabel") or item:IsA("TextButton")) and item.Visible then
+                                    words[#words+1]=tostring(item.Text):lower()
+                                end
+                            end
+                            local message=table.concat(words," ")
+                            if message:find("error code: 277",1,true) or message:find("error code 277",1,true)
+                                or message:find("error code (277)",1,true) then return true end
+                        end
+                    end
+                end
+                return false
+            end)
+            if not ok or not found then recovery.prompt277Since=nil; return false end
+            local now=os.clock()
+            recovery.prompt277Since=recovery.prompt277Since or now
+            return now-recovery.prompt277Since>=5 and now>=recovery.externalTeleportUntil
+        end
         local function observeDisconnect()
             if not session.alive or not recovery.reconnect then return end
             local ok, value = pcall(function() return gui:GetErrorCode() end)
             recovery.canRead = ok
             if not ok or value == nil then
                 recovery.canRead = false
+                if persistent277Prompt() then
+                    recovery.detectorState="Persistent code 277 prompt"
+                    recovery.lastDisconnect="DisconnectConnectionLost (277)"; recovery.lastError="DisconnectConnectionLost"
+                    request("reconnect",os.clock()); return "recoverable"
+                end
                 recovery.detectorState = "Unavailable"
                 if not recovery.exhausted then recovery.reconnectStatus = "Disconnect API unavailable; cannot confirm retry" end
                 return "unavailable"
@@ -3081,6 +3459,11 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             if code and reconnectCodes[code] then name=reconnectCodes[code] end
             local label = name and (name .. (code and " ("..code..")" or "")) or "Unknown"
             if name == "OK" or name == "None" or name == "NoError" or name == "0" then
+                if persistent277Prompt() then
+                    recovery.detectorState="Persistent code 277 prompt"
+                    recovery.lastDisconnect="DisconnectConnectionLost (277)"; recovery.lastError="DisconnectConnectionLost"
+                    request("reconnect",os.clock()); return "recoverable"
+                end
                 if recovery.reason and not recovery.dispatched then
                     clearRecovery()
                     recovery.reconnectStatus = "Disconnect cleared; retry cancelled"
@@ -3413,7 +3796,9 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         if not summary or not summary.centroid or packs.packOwner(pack) then return false end
         for _, enemy in ipairs(summary.members) do
             local hp = world:get(enemy, components.CurrentHealth)
-            if (farm.activeMode == "quest" and quest.matches and quest.matches(enemy) or farm.activeMode ~= "quest" and isCombatEnemy(enemy, farm.activeMode == "raid")) and type(hp) == "number" and hp > 0 and world:has(enemy, components.Targetable)
+            local id=world:get(enemy,components.Character)
+            local giftMatch=farm.activeMode~="gift" or type(id)=="string" and id:match("^christmas_gift_")~=nil
+            if giftMatch and (farm.activeMode == "quest" and quest.matches and quest.matches(enemy) or farm.activeMode ~= "quest" and isCombatEnemy(enemy, farm.activeMode == "raid")) and type(hp) == "number" and hp > 0 and world:has(enemy, components.Targetable)
                 and not world:has(enemy, components.Sealed) and not world:has(enemy, components.OtherWorld)
                 and teamUtils.areEntitiesHostile(entity, enemy) then return true end
         end
@@ -3489,12 +3874,14 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         farm.center = summary.centroid
         farm.facing = farm.facing or packFacing(summary, root)
         local point
-        if farm.method == "Legit" or farm.position == "Behind" then
-            point = farm.center - farm.facing * farm.distance
-        elseif farm.position == "Above" then
-            point = farm.center + Vector3.new(0, farm.distance, 0)
+        if farm.activeSettings().position=="Below" then
+            point=farm.center-Vector3.new(0,farm.activeSettings().distance,0)
+        elseif farm.activeSettings().method == "Legit" or farm.activeSettings().position == "Behind" then
+            point = farm.center - farm.facing * farm.activeSettings().distance
+        elseif farm.activeSettings().position == "Above" then
+            point = farm.center + Vector3.new(0, farm.activeSettings().distance, 0)
         else
-            point = farm.center - Vector3.new(0, farm.distance, 0)
+            point = farm.center - Vector3.new(0, farm.activeSettings().distance, 0)
         end
         -- Probe from the unmodified centroid height, even for Below.
         local ground = floorAt(Vector3.new(point.X, farm.center.Y, point.Z), root, humanoid)
@@ -3502,7 +3889,10 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         -- Tween checks the destination floor, not intervening terrain.
         ground = ground or (farm.center.Y + clearance(root, humanoid))
         farm.groundGoal = Vector3.new(point.X, ground, point.Z)
-        local y = farm.position == "Above" and farm.method ~= "Legit" and math.max(ground, point.Y) or ground
+        local y
+        if farm.activeSettings().position=="Below" then y=point.Y
+        elseif farm.activeSettings().position=="Above" and farm.activeSettings().method~="Legit" then y=math.max(ground,point.Y)
+        else y=ground end
         farm.goal = Vector3.new(point.X, y, point.Z)
         farm.arrived = false
     end
@@ -3580,7 +3970,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         local dps=S.dps or math.max(1,(S.referenceHP or r.hp)/8)
         local clear=math.max(0.4,r.hp/dps)
         if sample then clear=math.max(0.4,sample.time*r.hp/math.max(1,sample.hp)) end
-        local travel=farm.method=="Teleport" and 0.35 or distance/math.max(1,speed)
+        local travel=farm.activeSettings().method=="Teleport" and 0.35 or distance/math.max(1,speed)
         local cycle=clear+travel+(state.gold and 1.3 or 0.2)
         local gold=sample and sample.gold or r.gold*(S.goldScale or 1)
         local xp=sample and sample.xp or r.xp*(S.xpScale or 1)
@@ -3749,7 +4139,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         end
         local mode=farm.levelMode
         -- Do not filter mandatory raid combat by overworld selections; quests retain their own filter.
-        if engaged or farm.activeMode=="quest" then mode="Nearest"
+        if engaged or farm.activeMode=="quest" or farm.activeMode=="gift" then mode="Nearest"
         elseif (farm.activeMode=="raid" or farm.activeMode=="tower") and (mode=="Selected Enemies" or mode:find("Lvl",1,true)) then mode="Smart Farm" end
         local legacy=mode=="Lowest Lvl" or mode=="Mid Lvl" or mode=="Highest Lvl"
         local candidates,levels,bestByLevel={}, {}, {}
@@ -3782,7 +4172,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         elseif #candidates>0 then
             S.referenceHP=minHP
             local humanoid=root.Parent:FindFirstChildOfClass("Humanoid")
-            local speed=farm.method=="Tween" and farm.tweenMaxSpeed or (humanoid and humanoid.WalkSpeed or 16)
+            local speed=farm.activeSettings().method=="Tween" and farm.activeSettings().tweenMaxSpeed or (humanoid and humanoid.WalkSpeed or 16)
             for _,c in ipairs(candidates) do c.pred=S.predict(c.r,c.distance,speed) end
             local chosen=S.choose(candidates,mode,farm.activeMode=="normal" and not engaged)
             if chosen then best,desc=chosen.pack,chosen.r end
@@ -3798,7 +4188,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
     local function advanceFarmTween(dt)
         local goal, humanoid = farm.tweenGoal, farm.humanoid
         if not goal then return end
-        if not movementEnabled(farm.moveOwner) or farm.method ~= "Tween" then
+        if not movementEnabled(farm.moveOwner) or farm.activeSettings().method ~= "Tween" then
             stopFarmMovement(); return
         end
         local root = humanoid and humanoid.RootPart
@@ -3813,7 +4203,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         for part in pairs(transit.parts) do
             if part.Parent and part.CanCollide then part.CanCollide = false end
         end
-        local grounded = farm.moveOwner == "gold" or farm.moveOwner == "quest" or farm.position ~= "Above"
+        local grounded = farm.moveOwner == "gold" or farm.moveOwner == "quest" or farm.activeSettings().position ~= "Above"
         local current = transit.position
         -- Refresh the landing height once the destination is close enough to be streamed.
         -- Do not climb rocks/slopes along the line of travel.
@@ -3843,7 +4233,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             farm.releaseTransit()
         end
         if distance <= 0.15 then finish(); return end
-        local targetSpeed = math.min(farm.tweenMaxSpeed, math.sqrt(2*TWEEN_ACCEL*distance))
+        local targetSpeed = math.min(farm.activeSettings().tweenMaxSpeed, math.sqrt(2*TWEEN_ACCEL*distance))
         farm.tweenSpeed = math.min(targetSpeed, (farm.tweenSpeed or 0)+TWEEN_ACCEL*dt)
         local travel = math.min(distance, math.max(0.02, farm.tweenSpeed*dt))
         if travel >= distance then finish(); return end
@@ -3856,17 +4246,23 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         farm.humanoid=humanoid
         local goal=farm.goal
         local delta=goal-root.Position
-        local distance=farm.method=="Legit" and flat(delta).Magnitude or delta.Magnitude
-        if farm.method=="Teleport" then
+        local distance=farm.activeSettings().method=="Legit" and flat(delta).Magnitude or delta.Magnitude
+        -- Below deliberately uses direct placement for every movement method: walking
+        -- and ground-snapped tweening cannot reach a position beneath the floor.
+        if (farm.moveOwner=="farm" or farm.moveOwner=="gold") and farm.activeSettings().position=="Below" then
+            if farm.holdBelow(root,goal,farm.groundGoal) then farm.arrived=true end
+            return
+        end
+        if farm.activeSettings().method=="Teleport" then
             if not farm.arrived then
                 local ground=floorAt(goal,root,humanoid)
                 if not ground then return end
                 local y=math.max(goal.Y,ground)
-                if farm.moveOwner=="gold" or farm.moveOwner=="quest" or farm.position~="Above" then y=ground end
+                if farm.moveOwner=="gold" or farm.moveOwner=="quest" or farm.activeSettings().position~="Above" then y=ground end
                 if distance>1.5 then root.CFrame=CFrame.new(goal.X,y,goal.Z)*root.CFrame.Rotation end
                 farm.arrived=true
             end
-        elseif farm.method=="Tween" then
+        elseif farm.activeSettings().method=="Tween" then
             if not farm.arrived and not farm.tweenGoal and now>=farm.nextMove then
                 farm.tweenGoal,farm.tweenSpeed=goal,0
             end
@@ -3919,7 +4315,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         -- A defeated target invalidates the scan deadline immediately.
         -- The update loop observes the finished encounter before this selection.
         if farm.pack and not farm.packAlive(farm.pack) then
-            stopFarmMovement()
+            stopFarmMovement(farm.activeSettings().position=="Below")
             farm.pack, farm.nextScan = nil, 0
             pendingPack, nextAttackAt, wasEngaged = nil, 0, false
         end
@@ -3928,7 +4324,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             -- Retain the cheaper stable-target scan cadence; search faster while idle.
             farm.nextScan = now + (pack and 0.35 or 0.15)
             if pack ~= farm.pack then
-                stopFarmMovement()
+                stopFarmMovement(farm.activeSettings().position=="Below")
                 farm.pack = pack
             end
             if summary then
@@ -4006,7 +4402,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 stopGoldMovement()
                 return true -- rescan before allowing a new group
             elseif not currentReady or currentDistance <= goldPickupRadius then
-                if farm.moveOwner == "gold" then stopFarmMovement() end
+                if farm.moveOwner == "gold" then stopFarmMovement(farm.activeSettings().position=="Below") end
                 return true -- let the native magnet finish
             else
                 nearest, nearestPos, nearestDistance = goldTarget, currentPos, currentDistance
@@ -4014,13 +4410,13 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         end
         if nearest then
             if farm.moveOwner ~= "gold" then
-                stopFarmMovement()
+                stopFarmMovement(farm.activeSettings().position=="Below")
                 farm.pack, farm.nextScan = nil, 0
                 farm.moveOwner = "gold"
             end
             if goldTarget ~= nearest or not goldMoving then
                 goldTarget, goldMoving = nearest, true
-                local speed = farm.method == "Tween" and farm.tweenMaxSpeed or math.max(humanoid.WalkSpeed, 1)
+                local speed = farm.activeSettings().method == "Tween" and farm.activeSettings().tweenMaxSpeed or math.max(humanoid.WalkSpeed, 1)
                 goldDeadline = now + math.clamp(nearestDistance / speed + 3, 4, 15)
             end
             if not farm.goal then
@@ -4031,11 +4427,14 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                     return true
                 end
                 farm.groundGoal = Vector3.new(nearestPos.X, ground, nearestPos.Z)
-                farm.goal = farm.groundGoal
+                if farm.activeSettings().position=="Below" then
+                    local depth=math.min(farm.activeSettings().distance,math.max(0.5,goldPickupRadius*0.75))
+                    farm.goal=nearestPos-Vector3.new(0,depth,0)
+                else farm.goal = farm.groundGoal end
                 farm.arrived = false
             elseif farm.arrived and nearestDistance > goldPickupRadius then
                 -- Replan only if arrival did not put us inside the native radius.
-                stopFarmMovement()
+                stopFarmMovement(farm.activeSettings().position=="Below")
                 farm.moveOwner = "gold"
                 return true
             end
@@ -4048,7 +4447,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         end
         if waitingId or now < lootGraceUntil then
             if farm.moveOwner == "farm" then
-                stopFarmMovement()
+                stopFarmMovement(farm.activeSettings().position=="Below")
                 farm.pack, farm.nextScan = nil, 0
             end
             return true
@@ -4224,8 +4623,8 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                         warn("[HollowMoonHub Quest] "..diagnostic)
                     end
                 else quest.lastRejection=nil end
-                quest.pending={key=key,claimId=claimId,untilAt=os.clock()+(accepted and 8 or 10),message=message,detail=detail}
-                quest.nextAt=os.clock()+(accepted and 0 or 5); quest.nextPoll=0
+                quest.pending={key=key,claimId=claimId,untilAt=os.clock()+(accepted and 8 or 1),message=message,detail=detail}
+                quest.nextAt=os.clock()+(accepted and 0 or 1); quest.nextPoll=0
                 status(message,detail)
             end)
         end
@@ -4836,6 +5235,108 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             priority.refreshQueue()
         end
     end
+    -- Gift announcements identify worlds, but are not a history of already spawned gifts.
+    -- Run an initial/hourly sweep as well as prioritizing fresh announcements.
+    session.giftAnnouncements={}
+    do
+        local ok,connectionGift=pcall(function()
+            return network.ChristmasGifts_Appeared.OnClientEvent:Connect(function(id)
+                if type(id)=="string" and overworld.isArea(id) then
+                    session.giftAnnouncements[id]=os.clock()+600
+                end
+            end)
+        end)
+        if ok then table.insert(sessionConnections,connectionGift) end
+    end
+    function session.giftJourney(now,character)
+        local j=session.giftJourneyState
+        if not session.giftEnabled and not j then return false end
+        if workspace:GetAttribute("GamemodeId")~="overworld" then
+            if session.giftEnabled then session.giftStatus("Waiting for overworld") end
+            return false
+        end
+        local current=player:GetAttribute(overworld.CurrentWorldAttribute)
+        if not current then return false end
+        if not j then
+            if not session.giftEnabled or quest.active or priority.travelBusy or quest.travel or quest.busy
+                or priority.owner=="Raids" or priority.owner=="Towers" then return false end
+            local focusState=farm.liveFocus()
+            if focusState and focusState.phase=="engaged" then return false end
+            local due=now >= (session.giftSweepDue or 0)
+            local found=false
+            for id,expiry in pairs(session.giftAnnouncements) do
+                if expiry<=now then session.giftAnnouncements[id]=nil else found=true end
+            end
+            if not due and not found then return false end
+            local flags=data.Fusion.ClearedBosses and peek(data.Fusion.ClearedBosses)
+            if type(flags)~="table" then session.giftStatus("Waiting for world access data"); return false end
+            local queue,seen={},{}
+            local function add(id)
+                if not seen[id] and overworld.isArea(id) and overworld.isAreaOpen(flags,id) then
+                    seen[id]=true; queue[#queue+1]=id
+                end
+            end
+            add(current)
+            for id,expiry in pairs(session.giftAnnouncements) do if expiry>now then add(id) end end
+            if due then for _,id in ipairs(overworld.getReleasedWorldIds()) do add(id) end end
+            session.giftSweepDue=now+3600
+            j={origin=current,queue=queue,index=1,phase="visit",settledAt=nil}
+            session.giftJourneyState=j; session.giftCancel=false
+            resetFarm(); stopGoldMovement()
+        end
+        if not session.giftEnabled or session.giftCancel then j.phase="return" end
+        local travel= j.travelService
+        if not travel then
+            local ok,value=pcall(function() return require(child(services,"ClientOverworldTravelService")) end)
+            if not ok then session.giftStatus("World travel unavailable"); session.giftJourneyState=nil; return false end
+            travel=value; j.travelService=travel
+        end
+        if peek(travel.Busy) then session.giftStatus("Traveling between worlds"); return true end
+        if j.waitingFor then
+            if current~=j.waitingFor then
+                if now<(j.travelDeadline or 0) then session.giftStatus("Waiting for world arrival"); return true end
+                session.giftStatus("Travel failed: "..tostring(j.waitingFor))
+                j.waitingFor=nil
+                if j.phase=="return" then session.giftJourneyState=nil; return false end
+                j.index+=1
+            else
+                j.waitingFor=nil; j.settledAt=now; session.giftNextScan=0
+            end
+        end
+        local target=j.phase=="return" and j.origin or j.queue[j.index]
+        if not target then j.phase="return"; target=j.origin end
+        if target~=current then
+            local focusState=farm.liveFocus()
+            if focusState and focusState.phase=="engaged" then session.giftStatus("Finishing current fight"); return true end
+            if now<(j.nextTravelAttempt or 0) then return true end
+            j.nextTravelAttempt=now+2
+            resetFarm(); stopGoldMovement()
+            local ok,started=pcall(travel.Travel,target)
+            if ok and started==true then
+                j.waitingFor=target; j.travelDeadline=now+30
+                session.giftAvailable=false; session.giftStatus("Traveling: "..tostring(overworld.getAreaName(target) or target))
+            else session.giftStatus("Waiting for travel"); end
+            return true
+        end
+        if j.phase=="return" then
+            session.giftJourneyState=nil; session.giftAvailable=false
+            if session.giftEnabled then session.giftStatus("Sweep complete | waiting") else session.giftStatus("Off") end
+            priority.nextAt=0
+            return false
+        end
+        if not j.settledAt then j.settledAt=now end
+        local focusState=farm.liveFocus()
+        if session.giftAvailable or (focusState and focusState.phase=="engaged") then
+            j.lastGiftAt=now; session.giftStatus("Farming gifts: "..tostring(overworld.getAreaName(current) or current))
+            return true
+        end
+        if now-j.settledAt<2 or (j.lastGiftAt and now-j.lastGiftAt<2) then
+            session.giftStatus("Searching: "..tostring(overworld.getAreaName(current) or current)); return true
+        end
+        session.giftAnnouncements[current]=nil
+        j.index+=1; j.settledAt=nil; j.lastGiftAt=nil
+        return true
+    end
     local elapsed, busy, errors, retryAt = 0, false, 0, 0
     local function update()
         if peek(data.Status) ~= "ready" then
@@ -4850,10 +5351,40 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         local now = os.clock()
         -- Loot owns movement before the scheduler selects its next activity.
         if farm.droppedStep(now,character) then return end
-        priority.step(now,character)
-        local questActive = questStep(now,character)
+        local giftJourneyActive=session.giftJourney(now,character)
+        if giftJourneyActive then
+            priority.owner="Regular Farm"; priority.activity="Regular Farm"; priority.travelBusy=false
+        else priority.step(now,character) end
+        local questActive = not giftJourneyActive and questStep(now,character) or false
         if priority.travelBusy or (workspace:GetAttribute("GamemodeId")=="overworld" and (priority.owner=="Raids" or priority.owner=="Towers")) then return end
         local gamemode = workspace:GetAttribute("GamemodeId")
+        if session.giftEnabled and gamemode=="overworld" and not quest.active then
+            if now >= (session.giftNextScan or 0) then
+                session.giftNextScan=now+0.5
+                local currentFocus=farm.liveFocus()
+                local giftFound=false
+                for pack,summary in pairs(packs.activeSummaries()) do
+                    if summary.centroid and not packs.packOwner(pack) then
+                        for _,enemy in ipairs(summary.members) do
+                            local id=world:get(enemy,components.Character)
+                            local hp=world:get(enemy,components.CurrentHealth)
+                            if type(id)=="string" and id:match("^christmas_gift_")
+                                and type(hp)=="number" and hp>0 and world:has(enemy,components.Targetable)
+                                and not world:has(enemy,components.Sealed) and not world:has(enemy,components.OtherWorld)
+                                and (not currentFocus or currentFocus.phase~="engaged" or (currentFocus.packSet and currentFocus.packSet[pack])) then
+                                giftFound=true; break
+                            end
+                        end
+                    end
+                    if giftFound then break end
+                end
+                session.giftAvailable=giftFound
+                session.giftStatus(giftFound and "Gift found | farming" or "Waiting for gifts")
+            end
+        else
+            session.giftAvailable=false
+            if session.giftEnabled then session.giftStatus(gamemode~="overworld" and "Waiting for overworld" or "Waiting for current quest") end
+        end
         local mode = farm.mode()
         if farm.activeMode ~= mode or farm.activeGamemode ~= gamemode then
             -- Do not cancel an NPC/quest-item approach just because combat ended.
@@ -4894,7 +5425,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         end
         if lootBusy and farm.moveOwner == "farm" then
             farm.smart.cancel()
-            stopFarmMovement()
+            stopFarmMovement(farm.activeSettings().position=="Below")
             farm.pack, farm.nextScan = nil, 0
         end
         if not lootBusy then
@@ -4970,6 +5501,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
         session.tick("Raid chests",raidChestStep,now)
         session.tick("Raid completion",raidFinishStep,now)
         session.tick("Upgrades",upgradeStep,now)
+        if session.extractStep then session.tick("Extractor",session.extractStep,now) end
         session.tick("Summons",summonStep,now)
         if quest.refreshList then session.tick("Quest list",quest.refreshList,now) end
         if not session.alive or busy then return end
