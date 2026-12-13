@@ -1,6 +1,6 @@
--- HollowMoonHub | v1.5.41 | Separate raid movement
+-- HollowMoonHub | v1.5.42 | Mobile connection recovery
 -- Server combat rules remain authoritative.
-local VERSION = "1.5.41"
+local VERSION = "1.5.42"
 local FOLDER = "HollowMoonHub/Place_78266264678775"
 local SOURCE = "https://raw.githubusercontent.com/Mold53/OasisUI/main/dist/OasisUI.lua"
 local Players = game:GetService("Players")
@@ -3405,39 +3405,82 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 clearRecovery()
             end
         end
-        -- The user's other hub detects a persistent Roblox code-277 prompt.
-        -- Keep this game's destination and existing retry controller.
-        local function persistent277Prompt()
-            local ok,found=pcall(function()
+        -- Mobile clients may expose a visible Roblox disconnect prompt even when
+        -- GuiService:GetErrorCode() is unavailable or reports no error.
+        local function visibleThrough(node, root)
+            while node and node~=root do
+                if node:IsA("GuiObject") and not node.Visible then return false end
+                if node:IsA("ScreenGui") and not node.Enabled then return false end
+                node=node.Parent
+            end
+            return node==root
+        end
+        local function persistentDisconnectPrompt(now)
+            local ok,code=pcall(function()
                 local core=game:GetService("CoreGui")
-                for _,node in ipairs(core:GetDescendants()) do
-                    if node.Name=="ErrorPrompt" then
-                        local visible=true
-                        local parent=node
-                        while parent and parent~=core do
-                            if parent:IsA("GuiObject") and not parent.Visible then visible=false; break end
-                            if parent:IsA("ScreenGui") and not parent.Enabled then visible=false; break end
-                            parent=parent.Parent
-                        end
-                        if visible and parent==core then
-                            local words={}
-                            for _,item in ipairs(node:GetDescendants()) do
-                                if (item:IsA("TextLabel") or item:IsA("TextButton")) and item.Visible then
-                                    words[#words+1]=tostring(item.Text):lower()
-                                end
+                local root=core:FindFirstChild("RobloxPromptGui") or core
+                local found=nil
+                for _,node in ipairs(root:GetDescendants()) do
+                    if node.Name=="ErrorPrompt" and visibleThrough(node,core) then
+                        local words={}
+                        for _,item in ipairs(node:GetDescendants()) do
+                            if (item:IsA("TextLabel") or item:IsA("TextButton")) and item.Visible and visibleThrough(item,node) then
+                                words[#words+1]=tostring(item.Text):lower()
                             end
-                            local message=table.concat(words," ")
-                            if message:find("error code: 277",1,true) or message:find("error code 277",1,true)
-                                or message:find("error code (277)",1,true) then return true end
+                        end
+                        local message=table.concat(words," ")
+                        for number in message:gmatch("error%s+code%s*[:%(]?%s*(%d+)") do
+                            local n=tonumber(number)
+                            -- A conflicting or non-allowlisted prompt must not initiate a retry.
+                            if not reconnectCodes[n] or (found and n~=found) then return false end
+                            found=n
                         end
                     end
                 end
-                return false
+                return found
             end)
-            if not ok or not found then recovery.prompt277Since=nil; return false end
-            local now=os.clock()
-            recovery.prompt277Since=recovery.prompt277Since or now
-            return now-recovery.prompt277Since>=5 and now>=recovery.externalTeleportUntil
+            if not ok or not code then
+                recovery.promptCode,recovery.promptSince=nil,nil
+                return nil, ok and (code==false and "blocked" or "absent") or "unavailable"
+            end
+            if recovery.promptCode~=code then
+                recovery.promptCode,recovery.promptSince=code,now
+            end
+            if now<recovery.externalTeleportUntil then return nil,"transition" end
+            if now-recovery.promptSince<5 then return nil,"observing" end
+            return code,"confirmed"
+        end
+        local function observePrompt(now)
+            local code,state=persistentDisconnectPrompt(now)
+            if code then
+                local name=reconnectCodes[code]
+                recovery.detectorState="Persistent code "..code.." prompt"
+                recovery.lastDisconnect=name.." ("..code..")"
+                recovery.lastError=name
+                request("reconnect",now)
+                return "recoverable"
+            end
+            if state=="observing" then
+                recovery.detectorState="Confirming visible disconnect"
+                if not recovery.reason and not recovery.exhausted then recovery.reconnectStatus="Confirming disconnect prompt" end
+                return "observing"
+            end
+            if state=="transition" then
+                recovery.detectorState="Teleport in progress"
+                return "transition"
+            end
+            if state=="blocked" then
+                recovery.detectorState="Non-retryable or conflicting prompt"
+                if recovery.reason then clearRecovery() end
+                recovery.exhausted=true
+                recovery.lastError="PromptBlocked"
+                recovery.reconnectStatus="Not retried: non-recoverable prompt"
+                return "blocked"
+            end
+            if state=="absent" and recovery.lastError=="PromptBlocked" then
+                recovery.lastError,recovery.exhausted=nil,false
+            end
+            return nil
         end
         local function observeDisconnect()
             if not session.alive or not recovery.reconnect then return end
@@ -3445,11 +3488,8 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             recovery.canRead = ok
             if not ok or value == nil then
                 recovery.canRead = false
-                if persistent277Prompt() then
-                    recovery.detectorState="Persistent code 277 prompt"
-                    recovery.lastDisconnect="DisconnectConnectionLost (277)"; recovery.lastError="DisconnectConnectionLost"
-                    request("reconnect",os.clock()); return "recoverable"
-                end
+                local promptResult=observePrompt(os.clock())
+                if promptResult then return promptResult end
                 recovery.detectorState = "Unavailable"
                 if not recovery.exhausted then recovery.reconnectStatus = "Disconnect API unavailable; cannot confirm retry" end
                 return "unavailable"
@@ -3459,11 +3499,8 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             if code and reconnectCodes[code] then name=reconnectCodes[code] end
             local label = name and (name .. (code and " ("..code..")" or "")) or "Unknown"
             if name == "OK" or name == "None" or name == "NoError" or name == "0" then
-                if persistent277Prompt() then
-                    recovery.detectorState="Persistent code 277 prompt"
-                    recovery.lastDisconnect="DisconnectConnectionLost (277)"; recovery.lastError="DisconnectConnectionLost"
-                    request("reconnect",os.clock()); return "recoverable"
-                end
+                local promptResult=observePrompt(os.clock())
+                if promptResult then return promptResult end
                 if recovery.reason and not recovery.dispatched then
                     clearRecovery()
                     recovery.reconnectStatus = "Disconnect cleared; retry cancelled"
@@ -3474,6 +3511,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                 recovery.detectorState = "Clear"
                 return "clear"
             end
+            recovery.promptCode,recovery.promptSince=nil,nil
             if name == "TeleportIsTeleporting" or code == 775 then
                 -- Do not issue another teleport while the engine reports one in progress.
                 recovery.detectorState = "Teleport in progress"
@@ -3523,7 +3561,9 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             local detail = "Teleport failed: " .. tostring(name)
             if type(message)=="string" and message~="" then detail=detail.." - "..message end
             -- A missing/ended destination may be transient; retry the ordinary entry place.
-            local retryable = retryableTeleportErrors[name] or missingTeleportErrors[name]
+            local lower=string.lower(detail)
+            local denied=lower:find("unauthor",1,true) or lower:find("permission",1,true) or lower:find("security",1,true) or lower:find("banned",1,true) or lower:find("restricted",1,true)
+            local retryable = not denied and (retryableTeleportErrors[name] or missingTeleportErrors[name])
             failed(detail, retryable == true)
         end)
         local teleportEventOK = optionalConnect(function() return player.OnTeleport end, function(teleportState, placeId)
@@ -3585,6 +3625,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
             Callback = function(on)
                 recovery.reconnect = on == true
                 recovery.exhausted = false
+                recovery.promptCode,recovery.promptSince=nil,nil
                 if not recovery.reconnect then
                     recovery.reconnectStatus, recovery.lastError = "Off", nil
                     if recovery.reason == "reconnect" then clearRecovery() end
@@ -3683,7 +3724,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                     elseif observed == "clear" then
                         clearRecovery()
                         recovery.reconnectStatus = "No disconnect reported; monitoring"
-                    elseif observed == "unavailable" then
+                    elseif observed == "unavailable" or observed == "observing" then
                         recovery.deadline = now + 15
                         status(recovery.reason, "Cannot verify teleport; waiting for disconnect API")
                     end
@@ -3749,7 +3790,7 @@ if not ok then warn("HollowMoonHub Auto Execute: "..tostring(err)) end
                             local detail = tostring(err)
                             local lower = string.lower(detail)
                             local denied = lower:find("unauthor",1,true) or lower:find("permission",1,true) or lower:find("security",1,true) or lower:find("banned",1,true) or lower:find("restricted",1,true)
-                            local transient = not denied and (lower:find("timeout",1,true) or lower:find("timed out",1,true) or lower:find("network",1,true) or lower:find("flood",1,true) or lower:find("server full",1,true) or lower:find("server ended",1,true) or lower:find("teleport failed",1,true))
+                            local transient = not denied and (lower:find("timeout",1,true) or lower:find("timed out",1,true) or lower:find("network",1,true) or lower:find("internet",1,true) or lower:find("connection lost",1,true) or lower:find("transport io",1,true) or lower:find("flood",1,true) or lower:find("server full",1,true) or lower:find("server ended",1,true) or lower:find("teleport failed",1,true))
                             failed("Rejoin unavailable: " .. detail, transient and true or false)
                         end
                     end)
