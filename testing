@@ -121,18 +121,71 @@ do
     end
 end
 
+pcall(function()
+    local input=game:GetService("UserInputService")
+    local camera=workspace.CurrentCamera
+    session.mobile=input.TouchEnabled and (not input.KeyboardEnabled or
+        (camera and math.min(camera.ViewportSize.X,camera.ViewportSize.Y)<600))
+end)
 local Window = OasisUI:CreateWindow({
     Title="HollowMoonHub", Subtitle="Fighters", Icon="moon", Folder="HollowMoonCombat76023955686005",
     Theme="Sapphire", ToggleKey=Enum.KeyCode.RightShift, CloseAction="Confirm"
 })
+if session.mobile then
+    local ok,err=pcall(function()
+        local overlay=Instance.new("ScreenGui")
+        overlay.Name="HollowMoonTouch"
+        overlay.ResetOnSpawn=false
+        overlay.DisplayOrder=10000
+        session.touchGui=overlay
+        local button=Instance.new("TextButton")
+        button.Name="RestoreHub"
+        button.AnchorPoint=Vector2.new(1,0)
+        button.Position=UDim2.new(1,-10,0,8)
+        button.Size=UDim2.fromOffset(54,44)
+        button.BackgroundColor3=Color3.fromRGB(24,18,27)
+        button.TextColor3=Color3.fromRGB(255,235,241)
+        button.Text="Hub"
+        button.Font=Enum.Font.GothamBold
+        button.TextSize=15
+        Instance.new("UICorner",button).CornerRadius=UDim.new(0,14)
+        Instance.new("UIStroke",button).Color=Color3.fromRGB(224,69,100)
+        button.Parent=overlay
+        local function fit()
+            local camera=workspace.CurrentCamera
+            if camera and Window.SetSize then
+                local size=camera.ViewportSize
+                if size.X>200 and size.Y>200 then
+                    pcall(function() Window:SetSize(Vector2.new(math.min(540,size.X-24),math.min(620,size.Y-76))) end)
+                end
+            end
+            if Window.Center then pcall(function() Window:Center() end) end
+        end
+        button.Activated:Connect(function()
+            if env.HollowMoonCombatSession~=session then return end
+            if Window.SetVisible then pcall(function() Window:SetVisible(true) end)
+            elseif Window.Show then pcall(function() Window:Show() end) end
+            if Window.SetMinimized then pcall(function() Window:SetMinimized(false) end) end
+            fit()
+        end)
+        overlay:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit)
+        overlay.Parent=player:WaitForChild("PlayerGui",5)
+        fit()
+    end)
+    if not ok then warn("[HollowMoon] Touch controls",err) end
+end
 if Window.TabSection then Window:TabSection("Gameplay") end
-local tab = Window:Tab({Title="Auto Farm",Icon="swords"})
+local tab = Window:Tab({Columns=session.mobile and 1 or nil,Title="Auto Farm",Icon="swords"})
 local targetPanel=tab:Section({Title="Farm Targets",Side="Left"})
 if session.wrap then targetPanel=session.wrap(targetPanel) end
 local section = tab:Section({Title="Combat",Side="Left"})
 if session.wrap then section=session.wrap(section) end
-section:Toggle({Title="Auto Send Units",Description="Switch all units to the closest available enemy within 100 studs.",
-    Default=false,Flag="CombatSend",Callback=function(value) enabled.send=value end})
+local sendSwitch=section:Toggle({Title="Auto Send Units",Description="Switch all units to the closest available enemy within 100 studs.",
+    Default=false,Flag="CombatSend",Callback=function(value)
+        if type(value)~="boolean" or enabled.send==value then return end
+        enabled.send=value
+        if session.resetOrders then session.resetOrders() end
+    end})
 section:Toggle({Title="Auto Click",Description="Click up to 8 times per second during combat.",
     Default=false,Flag="CombatClick",Callback=function(value) enabled.click=value end})
 local clickMode = "Direct Remote"
@@ -154,7 +207,7 @@ local releaseFarm=function() end
 local resetCombat=function() end
 local farmTarget
 local holdingFarm=false
-local movement=tab:Section({Title="Movement",Side="Right"})
+local movement=tab:Section({Title="Movement",Side=session.mobile and "Left" or "Right"})
 if session.wrap then movement=session.wrap(movement) end
 movement:Segmented({Title="Farm Method",Values={"Teleport","Tween","Legit"},Default=farm.method,Flag="FarmMethod",
     Callback=function(v) if v=="Teleport" or v=="Tween" or v=="Legit" then farm.method=v end end})
@@ -165,7 +218,7 @@ movement:Slider({Title="Farm Distance",Min=3,Max=40,Step=1,Default=6,Suffix=" st
     Callback=function(v) farm.distance=math.clamp(tonumber(v) or 6,3,40) end})
 movement:Slider({Title="Tween Speed",Min=5,Max=200,Step=5,Default=60,Suffix=" studs/s",Flag="FarmSpeed",
     Callback=function(v) farm.speed=math.clamp(tonumber(v) or 60,5,200) end})
-local activity=tab:Section({Title="Live Status",Side="Right"})
+local activity=tab:Section({Title="Live Status",Side=session.mobile and "Left" or "Right"})
 local mapStatus=activity:Label({Text="World",Value="Loading"})
 local attackLabel=activity:Label({Text="Fighters",Value="Idle"})
 local farmLabel=activity:Label({Text="Movement",Value="Off"})
@@ -288,8 +341,39 @@ local function installEnemyList()
 end
 task.spawn(installEnemyList)
 
-local tabQ=Window:Tab({Title="Misc",Icon="gift"})
-local rewards=tabQ:Section({Title="Rewards",Icon="gift",Side="Right"})
+local tabQ=Window:Tab({Columns=session.mobile and 1 or nil,Title="Misc",Icon="gift"})
+session.flow={events="Trial first",routine="Farm first",finish="Return and resume"}
+do
+    local f=session.flow
+    local misc=tabQ
+    if misc.SubTab then tabQ=misc:SubTab({Title="Quests & Rewards",Icon="gift",Columns=session.mobile and 1 or nil}) or misc end
+    local page=misc.SubTab and misc:SubTab({Title="Priority",Icon="list-ordered",Columns=session.mobile and 1 or nil}) or misc
+    local box=page:Section({Title="Priority",Side="Left",Icon="list-ordered"})
+    if session.wrap then box=session.wrap(box) end
+    local function choice(key,title,options)
+        box:Dropdown({Title=title,Values=options,Default=f[key],Flag="Priority_"..key,AllowNone=false,Callback=function(v)
+            if type(v)=="table" then v=v.Value or v.Title or v[1] end
+            for _,value in ipairs(options) do if v==value then f[key]=value break end end
+        end})
+    end
+    choice("events","When both are ready",{"Trial first","Raid first"})
+    choice("routine","Outside events",{"Farm first","Summon first"})
+    choice("finish","After an event",{"Return and resume","Stay and pause"})
+    box:Paragraph({Content="A started event keeps control until it ends. Farm first includes quests. Summon first pauses both while Auto Summon is on. Stop at Room waits for the trial to end."})
+    local live=page:Section({Title="Workflow",Icon="activity",Side=session.mobile and "Left" or "Right"})
+    local nowLabel=live:Label({Text="Active",Value="Waiting"})
+    local dest=live:Label({Text="Return map",Value="—"})
+    local last,prior
+    f.show=function(name)
+        if last~=name then last=name pcall(function() nowLabel:SetValue(name) end) end
+        if prior~=f.home then prior=f.home pcall(function() dest:SetValue(prior or "—") end) end
+    end
+    live:Button({Title="Resume Here",Icon="play",Callback=function()
+        if f.pause or f.returning then f.cancel=true end
+    end})
+    live:Paragraph({Content="Resume Here cancels pending return attempts and lets your enabled routines run on this map. It cannot cancel a trip already sent."})
+end
+local rewards=tabQ:Section({Title="Rewards",Icon="gift",Side=session.mobile and "Left" or "Right"})
 if session.wrap then rewards=session.wrap(rewards) end
 
 rewards:Toggle({Title="Auto Collect Achievements",Description="Claim completed achievements as they unlock.",
@@ -298,9 +382,9 @@ rewards:Toggle({Title="Auto Spin Wheel",Description="Use free and stored spins a
     Default=false,Flag="RewardsWheel",Callback=function(value) enabled.wheel=value end})
 rewards:Toggle({Title="Auto Claim Daily Raid Ticket",Description="Claim a free ticket when ready and none is held.",
     Default=false,Flag="RewardsDailyRaidTicket",Callback=function(value) enabled.raidTicket=value end})
-local summonTab=Window:Tab({Title="Summoning",Icon="sparkles"})
-local starPage=summonTab.SubTab and summonTab:SubTab({Title="Stars & Crafting",Icon="sparkles"}) or summonTab
-local fighterPage=summonTab.SubTab and summonTab:SubTab({Title="Fighters",Icon="users"}) or summonTab
+local summonTab=Window:Tab({Columns=session.mobile and 1 or nil,Title="Summoning",Icon="sparkles"})
+local starPage=summonTab.SubTab and summonTab:SubTab({Columns=session.mobile and 1 or nil,Title="Stars & Crafting",Icon="sparkles"}) or summonTab
+local fighterPage=summonTab.SubTab and summonTab:SubTab({Columns=session.mobile and 1 or nil,Title="Fighters",Icon="users"}) or summonTab
 local starsPanel=starPage:Section({Title="Stars",Icon="star",Side="Left"})
 if session.wrap then starsPanel=session.wrap(starsPanel) end
 local starKeys={["Z Star"]="GokuEgg",["Ninja Star"]="NarutoEgg",["Pirate Star"]="OnePieceEgg",["Hero Star"]="MHAEgg"}
@@ -359,6 +443,7 @@ local function requestReward(key,service,method,...)
     local codec=require(networker.NetworkerProtocol)
     local remote=networker._remotes[service].RemoteFunction
     if not active(key) then return end
+    if (key=="summon" or key=="quest" or key=="craft" or key=="craftOnce") and enabled.trialBusy then return end
     return codec.decodeResponse(nil,remote:InvokeServer(codec.encode(method,...)))
 end
 local claimed,retry={},{}
@@ -477,8 +562,18 @@ local function locate(key,root)
     return target,distance
 end
 local questBusy,questEnemy,questWorld=false,nil,nil
+session.background=function()
+    local f=session.flow
+    local summon=f.routine=="Summon first" and enabled.summon
+    if summon then questBusy,questEnemy=false,nil end
+    enabled.preferSummon=summon
+    if not enabled.trialBusy then
+        if summon and (holdingFarm or farmTarget) then releaseFarm() resetCombat() end
+        f.show(summon and "Summoning" or (enabled.quest and questBusy and "Quest") or (enabled.farm and "Farming") or (enabled.summon and "Summoning") or "Idle")
+    end
+end
 local function summonStep()
-    if enabled.crafting or enabled.trialBusy or questBusy or enabled.farm then return 1 end
+    if enabled.crafting or enabled.trialBusy or questBusy or (enabled.farm and not enabled.preferSummon) then return 1 end
     if not active("summon") then return 1 end
     local label=next(starSelection)
     if not label then return summonStatus("Select a star.",2) end
@@ -522,7 +617,7 @@ local function summonStep()
         if not approachStar(character,target) then return summonStatus("No suitable ground near "..label..".",5) end
         return summonStatus("Moved to "..label..". Checking range…",0.6)
     end
-    if enabled.trialBusy or enabled.crafting or enabled.farm or questBusy or selectedStar~=label then return 0.5 end
+    if enabled.trialBusy or enabled.crafting or (enabled.farm and not enabled.preferSummon) or questBusy or selectedStar~=label then return 0.5 end
     local cycle=4.5/speed
     -- Open accepts only the star key. The server applies the current batch bonus.
     local start=os.clock()
@@ -583,11 +678,11 @@ local heartbeat = game:GetService("RunService").Heartbeat
 -- Summoning inventory. Keep fighter identity separate from changing names, levels and equipment.
 local function fighterWorkflow()
     local page=fighterPage or summonTab
-    local craft=(starPage or summonTab):Section({Title="Map Crafting",Icon="hammer",Side="Right"})
+    local craft=(starPage or summonTab):Section({Title="Map Crafting",Icon="hammer",Side=session.mobile and "Left" or "Right"})
     if session.wrap then craft=session.wrap(craft) end
     local team=page:Section({Title="Fighters",Icon="users",Side="Left"})
     if session.wrap then team=session.wrap(team) end
-    local fuse=page:Section({Title="Fusion",Icon="sparkles",Side="Right"})
+    local fuse=page:Section({Title="Fusion",Icon="sparkles",Side=session.mobile and "Left" or "Right"})
     if session.wrap then fuse=session.wrap(fuse) end
     local rarities={"Common","Rare","Epic","Legendary","Mythical","Secret","Raid","Special"}
     local managed=session.autoLocks or {}
@@ -646,12 +741,12 @@ local function fighterWorkflow()
         if dirty then storeLocks() end
     end
     local function column(variant,side)
-        local card=page:Section({Title=variant.." Rules",Side=side})
+        local card=page:Section({Title=variant.." Rules",Side=session.mobile and "Left" or side})
         if session.wrap then card=session.wrap(card) end
         for _,name in ipairs(rarities) do
             local rarity=name
             local row=rules[variant]
-            local make=card.Segmented or card.Dropdown
+            local make=session.mobile and card.Dropdown or card.Segmented or card.Dropdown
             make(card,{Title=rarity,Flag="Rule_"..variant.."_"..rarity,
                 Values={"Keep","Sell","Fuse","Lock"},Default=row[rarity],AllowNone=false,
                 Callback=function(value)
@@ -1115,7 +1210,7 @@ local function installSession()
     local connections={}
     local generation,joining,inTransit=0,false,false
     local page=Window.SettingsTab
-    if not page or type(page.Section)~="function" then page=Window:Tab({Title="Settings",Icon="settings"}) end
+    if not page or type(page.Section)~="function" then page=Window:Tab({Columns=session.mobile and 1 or nil,Title="Settings",Icon="settings"}) end
     local box=page:Section({Title="Session",Side="Left",Icon="wifi"})
     if session.wrap then box=session.wrap(box) end
     local label=box:Label({Text="Connection",Value="Connected"})
@@ -1125,28 +1220,129 @@ local function installSession()
         if ok and c then connections[#connections+1]=c end
         return ok and c~=nil
     end
+    local stopped,busy=false,false
     session.stopSession=function()
+        stopped=true
         generation=generation+1
         for _,c in ipairs(connections) do pcall(function() c:Disconnect() end) end
         connections={}
+        if session.touchGui then session.touchGui:Destroy() session.touchGui=nil end
     end
-    local idle=listen(function()
-        return player.Idled:Connect(function()
-            if not active("idleGuard") then return end
-            local ok=pcall(function()
-                local user=game:GetService("VirtualUser")
-                user:CaptureController()
-                local p=Vector2.new(0,0)
-                local camera=workspace.CurrentCamera.CFrame
-                user:Button2Down(p,camera)
-                task.wait(0.1)
-                user:Button2Up(p,camera)
-            end)
-            if active("idleGuard") then status(ok and "Idle input sent" or "Idle input unavailable") end
+    local guard=box:Label({Text="Idle protection",Value="Off"})
+    local clockLabel=box:Label({Text="Game idle time",Value="—"})
+    local nextCheck,lastAttempt,attempts=0,-100,0
+    local preferKey=true
+    local lastSignal,observing=-100,false
+    observing=listen(function()
+        return game:GetService("UserInputService").InputBegan:Connect(function()
+            lastSignal=os.clock()
         end)
     end)
-    box:Toggle({Title="Anti AFK",Default=false,Flag="SessionIdle",Description="Send input when Roblox reports inactivity.",
-        Callback=function(v) enabled.idleGuard=v==true if v and not idle then status("Idle detection unavailable") end end})
+    local tracker
+    local function idleSeconds()
+        local ok,v=pcall(function()
+            if not tracker then
+                local module=storage.Shared.Services:FindFirstChild("ReconnectService")
+                if not module then return end
+                tracker=require(module)
+            end
+            return tracker:GetIdleSeconds()
+        end)
+        if ok and type(v)=="number" then return v end
+    end
+    local function reportIdle(text)
+        if not stopped then pcall(function() guard:SetValue(text) end) end
+    end
+    local function mouse()
+        local user=game:GetService("VirtualUser")
+        local point=Vector2.new(0,0)
+        local cam=workspace.CurrentCamera
+        local frame=cam and cam.CFrame or CFrame.new()
+        pcall(function() user:CaptureController() end)
+        local down=pcall(function() user:Button2Down(point,frame) end)
+        if not down then user:ClickButton2(point,frame) return end
+        task.wait(0.1)
+        user:Button2Up(point,frame)
+    end
+    local function key()
+        local input=game:GetService("VirtualInputManager")
+        local k=Enum.KeyCode.F15
+        input:SendKeyEvent(true,k,false,game)
+        task.wait(0.1)
+        input:SendKeyEvent(false,k,false,game)
+    end
+    local function pulse(reason)
+        if stopped or busy or not active("idleGuard") then return end
+        local now=os.clock()
+        if now-lastAttempt<5 and reason~="Test" then return end
+        local typing=false
+        pcall(function() typing=game:GetService("UserInputService"):GetFocusedTextBox()~=nil end)
+        if typing and now-lastAttempt<120 then nextCheck=now+10 reportIdle("Paused while typing") return end
+        busy=true
+        lastAttempt=now
+        nextCheck=now+45
+        local useKey=preferKey and not typing
+        local result="Input blocked"
+        for i=1,2 do
+            if stopped or not active("idleGuard") then break end
+            local before=idleSeconds()
+            local start=os.clock()
+            local sent=pcall(useKey and key or mouse)
+            if sent then
+                task.wait(0.25)
+                local after=idleSeconds()
+                local mode=useKey and "Key" or "Mouse"
+                if before and after and after<1 and after<before then
+                    result=mode.." • game timer reset"
+                    preferKey=useKey
+                    break
+                elseif lastSignal>=start and (not after or after<1) then
+                    result=mode.." • input detected"
+                    preferKey=useKey
+                    break
+                elseif not observing and after==nil and i==2 then
+                    result="Input unverified"
+                else result="No reset detected" end
+            end
+            if typing then break end
+            useKey=not useKey
+        end
+        attempts=attempts+1
+        busy=false
+        if not stopped and active("idleGuard") then
+            reportIdle(reason.." • "..result)
+        end
+    end
+    listen(function()
+        return player.Idled:Connect(function(seconds)
+            if stopped or not active("idleGuard") then return end
+            if attempts>0 then preferKey=not preferKey end
+            pulse("Idle "..math.floor(tonumber(seconds) or 0).."s")
+        end)
+    end)
+    box:Toggle({Title="Anti AFK",Default=false,Flag="SessionIdle",
+        Description="Check input every 45 seconds and when idle. Keep the game open and in focus.",
+        Callback=function(v)
+            enabled.idleGuard=v==true
+            attempts=0
+            nextCheck=os.clock()+5
+            if not v then pcall(function() clockLabel:SetValue("—") end) end
+            reportIdle(v and "Armed • checking in 5s" or "Off")
+        end})
+    if box.Button then box:Button({Title="Test Anti AFK",Icon="activity",Callback=function()
+        if not active("idleGuard") then reportIdle("Turn on Anti AFK first") return end
+        pulse("Test")
+    end}) end
+    task.spawn(function()
+        while not stopped and env.HollowMoonCombatSession==session do
+            task.wait(5)
+            if not stopped and active("idleGuard") then
+                local seconds=idleSeconds()
+                pcall(function() clockLabel:SetValue(seconds and (math.floor(seconds).."s") or "Unavailable") end)
+                if os.clock()>=nextCheck then pulse("Timer") end
+            end
+        end
+    end)
     local teleport=game:GetService("TeleportService")
     local function reconnect()
         if joining or inTransit or not active("rejoin") then return end
@@ -1494,7 +1690,7 @@ local function questWorkflow()
             return 2
         end
         local data,slow=readState()
-        if enabled.trialBusy or gen~=generation or not active("quest") or player:GetAttribute("World")~=world then return 0.3 end
+        if enabled.trialBusy or enabled.preferSummon or gen~=generation or not active("quest") or player:GetAttribute("World")~=world then return 0.3 end
         if not data then
             questBusy,questEnemy=false,nil
             display("Waiting for quest data",world)
@@ -1585,7 +1781,7 @@ local function questWorkflow()
         -- The quest tracker supplies true. The NPC dialogue supplies false.
         if action=="TurnIn" then result=requestReward("quest","QuestsService",action,line,not visit)
         else result=requestReward("quest","QuestsService",action,line) end
-        if enabled.trialBusy or gen~=generation or not active("quest") or player:GetAttribute("World")~=world then return 1 end
+        if enabled.trialBusy or enabled.preferSummon or gen~=generation or not active("quest") or player:GetAttribute("World")~=world then return 1 end
         if type(result)~="table" or not result.Ok then
             local reason=type(result)=="table" and (result.Message or result.Refusal or result.Reason)
             local message=tostring(reason or "Quest request failed")
@@ -1604,7 +1800,7 @@ local function questWorkflow()
         return slow and 2 or 0.8
     end
     while env.HollowMoonCombatSession==session do
-        if active("quest") and not enabled.trialBusy then
+        if active("quest") and not enabled.trialBusy and not enabled.preferSummon then
             local ok,delay=pcall(update)
             if not ok then
                 questBusy,questEnemy=false,nil
@@ -2093,10 +2289,11 @@ local function farmStep(now)
         releaseFarm()
         return
     end
+    -- A combat reset can clear the objective without changing the movement hold.
+    farmTarget=target
     if changed then
         m.floorSample=nil
         m.target=target
-        farmTarget=target
         m.goal,m.path,m.last=nil,nil,nil
         m.replan=0
         local look=part.CFrame.LookVector
@@ -2239,12 +2436,37 @@ local function recoverStall(now,best,team,engaged)
     return true
 end
 local nextScan, nextClick, nextOrder = 0,0,0
+session.resetOrders=function()
+    pending={}
+    watchFight,unassigned,waitingSince=nil,nil,nil
+    nextScan,nextOrder=0,0
+    lastReport=nil
+    report(enabled.send and "Scanning for fighters" or "Auto Send off")
+end
+session.pollSend=function(now)
+    if not sendSwitch or not sendSwitch.Get or now<(session.readSendAt or 0) then return end
+    session.readSendAt=now+0.5
+    local ok,value=pcall(sendSwitch.Get,sendSwitch)
+    if ok and type(value)=="boolean" and value~=enabled.send then
+        enabled.send=value
+        session.resetOrders()
+    end
+end
 local function step(now)
     local run=enabled.trialRun or enabled.raidArena
-    if enabled.trialBusy and not run and not enabled.trialManual then return end
+    if enabled.trialBusy and not run and not enabled.trialManual then
+        if enabled.send then
+            local f=session.flow or {}
+            report(f.pause or (f.returning and "Returning to map") or "Paused by event")
+        end
+        return
+    end
+    -- Summoning owns movement only. Standalone orders can still use nearby units.
+    local following=enabled.farm and not enabled.preferSummon
+    local questing=enabled.quest and questBusy and not enabled.preferSummon
     local objective
     if run or enabled.trialManual then objective=farmTarget
-    else objective=questBusy and questEnemy or (enabled.farm and farmTarget) end
+    else objective=questing and questEnemy or (following and farmTarget) end
     if not enabled.send then
         watchFight,unassigned=nil,nil
         report("Auto Send off")
@@ -2255,8 +2477,15 @@ local function step(now)
         if enabled.send then report("Settling into position") end
         return
     end
-    if (run or enabled.farm) and not enabled.trialManual and not objective then watchFight=nil unassigned=nil report("Waiting for target") return end
-    if not run and not enabled.trialManual and questBusy and (not objective or questWorld~=player:GetAttribute("World")) then watchFight=nil return end
+    if (run or following) and not enabled.trialManual and not objective then
+        watchFight=nil unassigned=nil
+        report(questing and "Waiting for quest target" or run and "Waiting for event target" or "Waiting for farm target")
+        return
+    end
+    if not run and not enabled.trialManual and questing and objective and questWorld~=player:GetAttribute("World") then
+        if following then watchFight=nil report("Loading quest map") return end
+        objective=nil
+    end
     local scan = enabled.send and now >= nextScan
     local click = enabled.click and now >= nextClick
     if not scan and not click then return end
@@ -2264,12 +2493,12 @@ local function step(now)
     local char = player.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
     local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if not root or not hum or hum.Health <= 0 then watchFight=nil return end
+    if not root or not hum or hum.Health <= 0 then watchFight=nil report("Waiting for character") return end
     local team, engaged = {}, {}
     local fighting = false
     for _,unit in ipairs(tags:GetTagged("WorldUnit")) do
         local owner = unit:FindFirstChild("Owner")
-        if owner and owner.Value == player and unit:IsDescendantOf(workspace) and unit.PrimaryPart then
+        if owner and owner.Value == player and unit:IsDescendantOf(workspace) then
             local uid = unit:GetAttribute("UnitUid")
             local order = unit:FindFirstChild("Attacking")
             local enemy = order and order.Value
@@ -2277,7 +2506,12 @@ local function step(now)
                 fighting = true
                 engaged[enemy] = true
             end
-            if type(uid)=="string" then team[uid] = {enemy=enemy,model=unit} end
+            if type(uid)=="string" and uid~="" then
+                local previous=team[uid]
+                if not previous or (unit.PrimaryPart and not previous.model.PrimaryPart) then
+                    team[uid]={enemy=enemy,model=unit}
+                end
+            end
         end
     end
     if click and fighting and (not objective or engaged[objective]) then
@@ -2304,6 +2538,7 @@ local function step(now)
     end
     if not next(team) then watchFight=nil unassigned=nil report("No active fighters") return end
     local best, distance, slots = nil,100,0
+    local full=false
     for _,enemy in ipairs(objective and {objective} or tags:GetTagged("Attackable")) do
         local part = enemy:IsA("Model") and enemy.PrimaryPart
         local attackers = enemy:FindFirstChild("Attackers")
@@ -2311,7 +2546,8 @@ local function step(now)
         if part and attackers and (not health or health.Value>0) and enemy:IsDescendantOf(workspace) and (not objective or tags:HasTag(enemy,"Attackable")) then
             local d = (part.Position-root.Position).Magnitude
             local room = (attackers:GetAttribute("Max") or 0)-(attackers:GetAttribute("Count") or 0)
-            if (not objective or enemy==objective) and d < distance and (room > 0 or engaged[enemy]) then
+            if d<=100 and room<=0 and not engaged[enemy] then full=true end
+            if (not objective or enemy==objective) and d<=100 and (not best or d<distance) and (room>0 or engaged[enemy]) then
                 best,distance,slots = enemy,d,room
             end
         end
@@ -2319,7 +2555,15 @@ local function step(now)
     if not best then
         watchFight=nil
         unassigned=nil
-        report("No target in range or slots full")
+        if full and objective and farmTarget==objective and not (questing and not run) then
+            -- Let an in-flight assignment replicate before abandoning the target.
+            for _,order in pairs(pending) do
+                if order.target==objective then report("Waiting for assignment") return end
+            end
+            farmTarget=nil
+            scanAt=0
+        end
+        report(full and "Target full • checking other enemies" or "No available enemy within 100 studs")
         return
     end
     local total,assigned=0,0
@@ -2366,7 +2610,7 @@ resetCombat=function()
 end
 -- Time Trial uses the replicated schedule, player run and server phase.
 local function installTrial()
-    local page=Window:Tab({Title="Time Trail/Raids",Icon="timer"})
+    local page=Window:Tab({Columns=session.mobile and 1 or nil,Title="Time Trail/Raids",Icon="timer"})
     local panel=page:Section({Title="Time Trial",Side="Left"})
     if session.wrap then panel=session.wrap(panel) end
     local info=panel
@@ -2508,7 +2752,20 @@ local function installTrial()
         end})
     if roomInput and roomInput.DependsOn and leaveSwitch then roomInput:DependsOn(leaveSwitch,nil,"Hide") end
     validateRoom()
+    local flow=session.flow or {}
+    local function progress(text) if flow.show then flow.show(text) end end
     local function take(key,run,index)
+        if key=="join" or key=="raidTravel" then
+            local map=player:GetAttribute("World")
+            if not flow.home and map and map~="Trial" and not map:match("Raid$") then
+                flow.home=map
+                local char=player.Character
+                local root=char and char:FindFirstChild("HumanoidRootPart")
+                flow.pose=root and root.CFrame
+                if motion and motion.lastCenter then flow.pose=CFrame.new(motion.lastCenter+Vector3.new(0,4,0)) end
+            end
+        end
+        if key then progress(({join="Joining trial",raidTravel="Joining raid",raid="Raid",battle="Trial battle",rest="Trial rest",stopped="Waiting for timeout",manual="Manual event",wait="Waiting",loading="Loading"})[key] or key) end
         if owner==key and runRoom==index and enabled.trialRun==run then return end
         owner,runRoom,stage=key,index,nil
         enabled.trialBusy=key~=nil
@@ -2532,8 +2789,64 @@ local function installTrial()
         return best
     end
     local actionDeadline,actionId=0,0
+    local fallback,accepted={},{}
+    local function returnStep(now,worlds,world,root)
+        if not flow.returning and not flow.pause then return false end
+        if flow.cancel then
+            flow.cancel,flow.pause,flow.returning,flow.home,flow.pose=nil,nil,nil,nil,nil
+            enabled.returnTrip=false
+            take(nil)
+            return false
+        end
+        if flow.pause then take("Paused") progress(flow.pause) return true end
+        local t=flow.returning
+        take("Returning")
+        progress("Returning to "..t.map)
+        if not root or not world or not worlds or now<t.wait then return true end
+        if world==t.map then
+            if not t.arrived then t.arrived=now+0.65 return true end
+            if now<t.arrived then return true end
+            if flow.pose and (root.Position-flow.pose.Position).Magnitude>12 then
+                root.AssemblyLinearVelocity=Vector3.zero
+                root.CFrame=flow.pose
+            end
+            flow.home,flow.pose,flow.returning=nil,nil,nil
+            enabled.returnTrip=false
+            take(nil)
+            return true
+        end
+        t.arrived=nil
+        if now<t.next then return true end
+        if t.tries>=2 or now>t.deadline then
+            flow.pause="Return unavailable • Resume Here"
+            enabled.returnTrip=false
+            return true
+        end
+        if player:GetAttribute("TravelOwnsTeleportPass")~=true and not t.pad then
+            local area=worlds:FindFirstChild(world)
+            local pad=area and closest("Teleport",area,root)
+            if pad then
+                t.pad=true
+                root.AssemblyLinearVelocity=Vector3.zero
+                root.CFrame=CFrame.new(pad.Position)
+                t.next=now+0.45
+                return true
+            end
+        end
+        t.tries=t.tries+1
+        t.next=now+7
+        enabled.returnTrip=true
+        task.spawn(function()
+            if flow.returning~=t or flow.cancel or not active("returnTrip") then return end
+            local ok,result=pcall(requestReward,"returnTrip","TravelService","Travel",t.map)
+            if flow.returning==t and ok and type(result)=="table" and result.Ok then t.tries=2 t.next=os.clock()+10 end
+        end)
+        return true
+    end
     local function visit(now,root,pad,action)
-        if not pad then show("Waiting for "..action.." pad") return end
+        local direct=(action=="Join" or action=="EnterHub") and not fallback[action]
+        if accepted[action] and now<accepted[action] then show("Waiting for arrival") return end
+        if not pad and not direct then show("Waiting for "..action.." pad") return end
         if pendingAction or now<cooldown then show(actionNote or action,lastRoom) return end
         local altar=action=="UseAltar"
         local travel=action=="Super Island"
@@ -2543,8 +2856,9 @@ local function installTrial()
             local rel=pad.CFrame:PointToObjectSpace(root.Position)
             return math.abs(rel.X)<=pad.Size.X/2 and math.abs(rel.Y)<=pad.Size.Y/2 and math.abs(rel.Z)<=pad.Size.Z/2
         end
-        if stage~=pad or not inside() then
-            if stage==pad and now<readyAt then return end
+        if direct then stage,readyAt=nil,now
+        elseif stage~=pad or not inside() then
+            if stage==pad and now<readyAt+2 then return end
             stage,readyAt=pad,now+0.45
             if not inside() then
                 root.AssemblyLinearVelocity=Vector3.zero
@@ -2562,7 +2876,7 @@ local function installTrial()
         show(action,lastRoom)
         task.spawn(function()
             local success,answer
-            if not active(key) or token~=actionId then return end
+            if not active(key) or token~=actionId or (not altar and owner~="join") then return end
             if travel then success,answer=pcall(requestReward,key,"TravelService","Travel","DBZ")
             else success,answer=pcall(requestReward,key,"TrialService",action) end
             if token~=actionId then return end
@@ -2570,10 +2884,12 @@ local function installTrial()
             cooldown=os.clock()+1.5
             if not active(key) then return end
             if success and type(answer)=="table" and answer.Ok then
+                if not altar then accepted[action]=math.max(now,os.clock())+8 end
                 actionNote="Waiting for server"
             else
                 actionNote=type(answer)=="table" and answer.Message or action.." retry"
-                cooldown=os.clock()+5
+                if direct then fallback[action]=true end
+                cooldown=os.clock()+(direct and 0.35 or 5)
             end
         end)
     end
@@ -2640,7 +2956,7 @@ local function installTrial()
         end)
     end
     local function installRaids()
-        local controls=page:Section({Title="Raid Events",Side="Right"})
+        local controls=page:Section({Title="Raid Events",Side=session.mobile and "Left" or "Right"})
         if session.wrap then controls=session.wrap(controls) end
         local stats=controls
         local function toggle(key,label,desc)
@@ -2723,7 +3039,7 @@ local function installTrial()
             ticketsLabel(tostring(daily+permanent).." total  •  "..daily.." daily")
             return daily+permanent
         end
-        local home,stagePad,ready,joined,attempted,entered
+        local stagePad,ready,joined,attempted,entered,needBeacon
         local entryCount,travelStart=0,nil
         local busy,after,note,travelAttempts=nil,0,nil,0
         local function send(now,key,destination)
@@ -2734,7 +3050,7 @@ local function installTrial()
             note=destination and ("Travel to "..destination) or "Joining raid"
             action(note)
             task.spawn(function()
-                if busy~=marker or not active(key) or player:GetAttribute("TrialRun")~=nil then return end
+                if busy~=marker or not active(key) or player:GetAttribute("TrialRun")~=nil or owner~="raidTravel" then return end
                 if not destination then
                     local holder=workspace:FindFirstChild("Worlds")
                     local current=holder and holder:GetAttribute("RaidId")
@@ -2755,7 +3071,9 @@ local function installTrial()
                     if not destination then joined=true end
                 else
                     note=(type(result)=="table" and result.Message) or "Request failed"
-                    if not destination and ok and type(result)=="table" and result.Ok==false and entryCount<2 then attempted=false end
+                    if not destination and ok and type(result)=="table" and result.Ok==false and entryCount<2 then
+                        attempted,needBeacon,after=false,true,os.clock()+0.4
+                    end
                 end
             end)
         end
@@ -2791,12 +3109,12 @@ local function installTrial()
             bossMeter(live and hp or 0,maxHp,live and ((shield and "Shielded  •  " or "")..
                 tostring(math.clamp(math.ceil(100*hp/maxHp),0,100)).."%") or "—")
             if phase=="Idle" or phase=="Ended" then
-                joined,attempted,stagePad=nil,nil,nil
+                joined,attempted,stagePad,needBeacon=nil,nil,nil,nil
                 entryCount=0
             end
             if busy and now>=after then busy=nil note="Travel unconfirmed" end
-            if home and def and world==def.World and entryCount==0 and travelAttempts>0 and not busy then after=0 end
-            if trialReady or id~=nil or world=="Trial" or owner=="join" or owner=="stopped" then
+            if def and world==def.World and entryCount==0 and travelAttempts>0 and not busy then after=0 end
+            if (trialReady and owner~="raidTravel" and not arena and flow.events~="Raid first") or id~=nil or world=="Trial" or owner=="join" or owner=="stopped" then
                 action("Trial priority")
                 return false
             end
@@ -2818,28 +3136,19 @@ local function installTrial()
                 travelAttempts=0
                 stagePad=nil
             end
+            if (joined or attempted) and phase=="Running" and not entered and now<after+6 then
+                take("raidTravel")
+                action("Waiting for arena")
+                return true
+            end
             if joined and scheduled then
-                if now<after then take("raidTravel") action("Waiting for arrival") return true end
+                if now<after+6 then take("raidTravel") action("Waiting for arrival") return true end
                 action("Entry submitted")
                 return false
             end
             local matches=def and (not next(chosen) or chosen[raidId])
             if not scheduled or not matches or not enabled.raidJoin then
-                if home and home~=world and enabled.raidJoin and root and travelAttempts<3 then
-                    take("raidTravel")
-                    if not busy and now>=after then
-                        travelStart=travelStart or now
-                        local map=world and worlds:FindFirstChild(world)
-                        if player:GetAttribute("TravelOwnsTeleportPass")~=true and map and now-travelStart<4 then
-                            local pad=closest("Teleport",map,root)
-                            if pad and not stand(now,root,pad) then action("Returning to travel pad") return true end
-                        end
-                        travelAttempts=travelAttempts+1
-                        send(now,"raidJoin",home)
-                    end
-                    return true
-                end
-                home,stagePad,travelAttempts,travelStart=nil,nil,0,nil
+                stagePad,travelAttempts,travelStart=nil,0,nil
                 action(scheduled and def and not matches and "Map excluded" or joined and "Entry submitted" or "Waiting")
                 return false
             end
@@ -2853,11 +3162,11 @@ local function installTrial()
                 action(tickets and "No tickets" or "Checking tickets")
                 return false
             end
-            if not root then action("Waiting for character") return false end
+            if attempted and not busy and now>=after then action(note or "Entry unconfirmed") return false end
+            if not root then take("raidTravel") action("Waiting for character") return true end
             if busy or now<after then take("raidTravel") action(note or "Waiting") return true end
             if world~=def.World then
                 if travelAttempts>=3 then action(note or "Travel unavailable") return false end
-                home=home or world
                 take("raidTravel")
                 travelStart=travelStart or now
                 if player:GetAttribute("TravelOwnsTeleportPass")~=true and now-travelStart<4 then
@@ -2878,10 +3187,10 @@ local function installTrial()
                     if pad then break end
                 end
             end
-            if not pad then action("Waiting for active beacon") return false end
+            if not pad then take("raidTravel") action("Waiting for active beacon") return true end
             if attempted then action(note or "Entry unconfirmed") return false end
             take("raidTravel")
-            if not stand(now,root,pad) then action("Approaching beacon") return true end
+            if needBeacon and not stand(now,root,pad) then action("Approaching beacon") return true end
             if enabled.raidJoin and not attempted then
                 take("raidTravel")
                 attempted=true
@@ -2921,6 +3230,7 @@ local function installTrial()
             take(nil)
         end
         if not armed then stoppedRun=nil end
+        if id~=nil and (enabled.trialJoin or enabled.trialFarm or armed or flow.home) then flow.run=id end
         if id~=nil and armed then
             if not stoppedRun and run and run:GetAttribute("TrialId")==selected then
                 local phase=run:GetAttribute("Phase")
@@ -2941,6 +3251,27 @@ local function installTrial()
         local hum=char and char:FindFirstChildOfClass("Humanoid")
         if not hum or hum.Health<=0 then root=nil end
 
+        local arena=world and world:match("Raid$")
+        if flow.run and not id then
+            if slot and slot:GetAttribute("Open") then blockedSlot,blockedUntil=slot,slot:GetAttribute("ChangesAt") end
+            flow.run=nil
+            flow.done=true
+        end
+        if arena and (enabled.raidJoin or enabled.raidFarm or flow.home) then flow.inRaid=true
+        elseif flow.inRaid and world then flow.inRaid=nil flow.done=true end
+        if flow.done and not id and not arena then
+            flow.done=nil
+            pendingAction,actionNote,cooldown=nil,nil,0
+            actionId=actionId+1
+            fallback,accepted={},{}
+            if flow.finish=="Stay and pause" then flow.pause="Paused • Resume Here"
+            elseif flow.home then
+                flow.returning={map=flow.home,wait=now+1.5,next=now+1.5,deadline=now+30,tries=0}
+            end
+        end
+        if (id or arena) and flow.returning then flow.returning=nil enabled.returnTrip=false end
+        if not id and not arena and returnStep(now,worlds,world,root) then return end
+        if not slot or not slot:GetAttribute("Open") then fallback,accepted={},{} end
         if pendingAction and (now>=actionDeadline or (pendingAction=="Join" and id~=nil)
             or (pendingAction=="EnterHub" and world=="Trial") or (pendingAction=="Super Island" and world=="DBZ")
             or (pendingAction=="UseAltar" and (not run or run:GetAttribute("Phase")~="Rest"))) then
@@ -2948,11 +3279,27 @@ local function installTrial()
             actionId=actionId+1
         end
         local isArena=world and world:match("Raid$")
+        if not world or not worlds then
+            if owner or flow.home then take("loading") progress("Loading map") end
+            return
+        end
         local trialReady=enabled.trialJoin and slot and slot:GetAttribute("Open") and not blockedSlot and not isArena
         if raidTick(now,worlds,world,id,root,trialReady) then return end
-        if not (enabled.trialFarm or enabled.trialJoin or armed) then take(nil) show("Off") return end
+        if not id and not arena and not trialReady and flow.home and not flow.run and not flow.inRaid then
+            local map=flow.home
+            if flow.finish=="Stay and pause" then flow.home,flow.pose=nil,nil
+            else
+                flow.returning={map=map,wait=now+1,next=now+1,deadline=now+30,tries=0}
+                returnStep(now,worlds,world,root)
+                return
+            end
+        end
+        if not (enabled.trialFarm or enabled.trialJoin or armed) then
+            if id~=nil and flow.home then take("manual") show("Manual trial") else take(nil) show("Off") end
+            return
+        end
         if id~=nil then
-            if not run then take(enabled.trialFarm and "loading" or nil) show("Loading trial") return end
+            if not run then take((enabled.trialFarm or enabled.trialJoin) and "loading" or nil) show("Loading trial") return end
             local phase=run:GetAttribute("Phase")
             local index=run:GetAttribute("Room") or 0
             local kind=run:GetAttribute("TrialId")
@@ -2988,7 +3335,7 @@ local function installTrial()
         else
             local area=worlds and world and worlds:FindFirstChild(world)
             local entry=closest("TowerDetect",area or workspace,root)
-            if world~="DBZ" and not entry then
+            if world~="DBZ" and not entry and fallback.EnterHub then
                 local pad=area and closest("Teleport",area,root)
                 visit(now,root,player:GetAttribute("TravelOwnsTeleportPass")==true and root or pad or root,"Super Island")
             else
@@ -3000,7 +3347,7 @@ local function installTrial()
         local success,err=pcall(tick,now)
         if not success then
             nextTick=now+3
-            if stoppedRun then take("stopped") else take(nil) end
+            if stoppedRun then take("stopped") elseif flow.home or flow.pause or flow.returning then take("loading") else take(nil) end
             show("Retrying • see Output")
             warn("[HollowMoon] Time Trial",err)
         end
@@ -3043,7 +3390,9 @@ while env.HollowMoonCombatSession == session do
     local now=os.clock()
     syncCharacter()
     trialTick(now)
-    if (enabled.raidArena or enabled.trialRun or (enabled.farm and not enabled.trialBusy)) and now>=movementRetry then
+    session.background()
+    if session.pollSend then session.pollSend(now) end
+    if (enabled.raidArena or enabled.trialRun or (enabled.farm and not enabled.trialBusy and not enabled.preferSummon)) and now>=movementRetry then
         local moved,problem=pcall(farmStep,now)
         if not moved then
             movementRetry=now+1
@@ -3056,7 +3405,9 @@ while env.HollowMoonCombatSession == session do
     if now>=retryAt then
         local success,err=pcall(step,now)
         if not success then
-            retryAt=now+2
+            retryAt=now+1
+            combatEvent,combatCodec=nil,nil
+            if session.resetOrders then session.resetOrders() end
             warn("[HollowMoon] Combat error",err)
             report("Combat retry • see Output")
         end
