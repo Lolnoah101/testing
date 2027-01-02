@@ -1,4 +1,4 @@
--- HollowMoonHub | OasisUI | Place 76023955686005
+-- HollowMoonHub | OasisUI | Place 76023955686005 | v2027.01.01.1
 local player = game:GetService("Players").LocalPlayer
 local storage = game:GetService("ReplicatedStorage")
 local env = type(getgenv) == "function" and getgenv() or shared
@@ -2790,6 +2790,13 @@ local function installTrial()
     end
     local actionDeadline,actionId=0,0
     local fallback,accepted={},{}
+    local joinMap,joinSlot,joinDifficulty
+    local function resetJoin(map,slot,difficulty)
+        joinMap,joinSlot,joinDifficulty=map,slot,difficulty
+        actionId=actionId+1
+        pendingAction,actionNote,stage,cooldown=nil,nil,nil,0
+        fallback,accepted={},{}
+    end
     local function returnStep(now,worlds,world,root)
         if not flow.returning and not flow.pause then return false end
         if flow.cancel then
@@ -2844,7 +2851,8 @@ local function installTrial()
         return true
     end
     local function visit(now,root,pad,action)
-        local direct=(action=="Join" or action=="EnterHub") and not fallback[action]
+        -- Stand on loaded pads before requesting entry. Retry if streaming is late.
+        local direct=not pad and (action=="Join" or action=="EnterHub") and now>=(fallback[action] or 0)
         if accepted[action] and now<accepted[action] then show("Waiting for arrival") return end
         if not pad and not direct then show("Waiting for "..action.." pad") return end
         if pendingAction or now<cooldown then show(actionNote or action,lastRoom) return end
@@ -2858,13 +2866,13 @@ local function installTrial()
         end
         if direct then stage,readyAt=nil,now
         elseif stage~=pad or not inside() then
-            if stage==pad and now<readyAt+2 then return end
+            if stage==pad and now<readyAt+0.6 then return end
             stage,readyAt=pad,now+0.45
             if not inside() then
                 root.AssemblyLinearVelocity=Vector3.zero
                 root.CFrame=altar and (pad.CFrame*CFrame.new(0,3,4)) or CFrame.new(pad.Position)
             end
-            show(altar and "Approaching altar" or "Moving to entrance",lastRoom)
+            show(altar and "Approaching altar" or (action=="Join" and "Moving to trial door" or "Moving to entrance"),lastRoom)
             return
         end
         if now<readyAt then return end
@@ -2876,7 +2884,12 @@ local function installTrial()
         show(action,lastRoom)
         task.spawn(function()
             local success,answer
-            if not active(key) or token~=actionId or (not altar and owner~="join") then return end
+            if token~=actionId then return end
+            if not active(key) or (not altar and (owner~="join" or not joinSlot or not joinSlot:GetAttribute("Open")
+                or player:GetAttribute("World")~=joinMap or player:GetAttribute("TrialRun")~=nil or selected~=joinDifficulty)) then
+                pendingAction=nil
+                return
+            end
             if travel then success,answer=pcall(requestReward,key,"TravelService","Travel","DBZ")
             else success,answer=pcall(requestReward,key,"TrialService",action) end
             if token~=actionId then return end
@@ -2884,11 +2897,11 @@ local function installTrial()
             cooldown=os.clock()+1.5
             if not active(key) then return end
             if success and type(answer)=="table" and answer.Ok then
-                if not altar then accepted[action]=math.max(now,os.clock())+8 end
+                if not altar then accepted[action]=math.max(now,os.clock())+4 end
                 actionNote="Waiting for server"
             else
                 actionNote=type(answer)=="table" and answer.Message or action.." retry"
-                if direct then fallback[action]=true end
+                if direct then fallback[action]=math.max(now,os.clock())+4 end
                 cooldown=os.clock()+(direct and 0.35 or 5)
             end
         end)
@@ -3271,7 +3284,8 @@ local function installTrial()
         end
         if (id or arena) and flow.returning then flow.returning=nil enabled.returnTrip=false end
         if not id and not arena and returnStep(now,worlds,world,root) then return end
-        if not slot or not slot:GetAttribute("Open") then fallback,accepted={},{} end
+        if joinSlot and (id~=nil or not enabled.trialJoin or slot~=joinSlot or not slot:GetAttribute("Open")
+            or selected~=joinDifficulty or blockedSlot) then resetJoin() end
         if pendingAction and (now>=actionDeadline or (pendingAction=="Join" and id~=nil)
             or (pendingAction=="EnterHub" and world=="Trial") or (pendingAction=="Super Island" and world=="DBZ")
             or (pendingAction=="UseAltar" and (not run or run:GetAttribute("Phase")~="Rest"))) then
@@ -3327,6 +3341,9 @@ local function installTrial()
             show(not enabled.trialJoin and "Manual join" or (slot and "Auto Join ready" or "Waiting for schedule"))
             return
         end
+        if joinMap~=world or joinSlot~=slot or joinDifficulty~=selected then
+            resetJoin(world,slot,selected)
+        end
         take("join")
         if not root then show("Waiting for character") return end
         if player:GetAttribute("World")=="Trial" then
@@ -3334,8 +3351,10 @@ local function installTrial()
             visit(now,root,door and closest("TrialDoorPad",door,root),"Join")
         else
             local area=worlds and world and worlds:FindFirstChild(world)
-            local entry=closest("TowerDetect",area or workspace,root)
-            if world~="DBZ" and not entry and fallback.EnterHub then
+            -- TrialService checks entrance tags throughout Workspace, including outside the map model.
+            local entry=area and closest("TowerDetect",area,root)
+            if not entry and world=="DBZ" then entry=closest("TowerDetect",workspace,root) end
+            if world~="DBZ" and not entry then
                 local pad=area and closest("Teleport",area,root)
                 visit(now,root,player:GetAttribute("TravelOwnsTeleportPass")==true and root or pad or root,"Super Island")
             else
